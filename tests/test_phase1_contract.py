@@ -345,11 +345,37 @@ async def test_system_prompt_updated_even_if_not_at_index_zero(agent, session, m
     # Conversational query will delegate to LLM mode (no StopResponse raised)
     await agent.on_user_turn_completed(chat_ctx, user_msg)
 
-    # The stable system prompt remains unchanged; per-turn facts are separate.
+    # The hook must NOT mutate the context with facts: that would invalidate
+    # LiveKit's preemptive generation. It only ensures the stable prompt exists.
+    sys_msgs = [item for item in chat_ctx.items if item.role == "system"]
+    assert len(sys_msgs) == 1
+    assert "Telugu-speaking real-estate" in sys_msgs[0].content[0]
+
+    # Facts are injected at LLM request time by llm_node(), not in the hook.
+    agent._inject_fresh_context(chat_ctx)
     sys_msgs = [item for item in chat_ctx.items if item.role == "system"]
     assert len(sys_msgs) == 2
     assert "Telugu-speaking real-estate" in sys_msgs[0].content[0]
     assert "Current validated lead context" in sys_msgs[1].content[0]
+
+
+# ── Test 11b: Preemptive context uses partial-transcript speculation ─────────
+
+def test_llm_node_context_uses_speculative_facts(agent, session):
+    session.stage = "location"
+    session.next_missing_field = "location"
+    session.set_speculative_facts(1, {"location": "Hyderabad"})
+
+    chat_ctx = lk_llm.ChatContext()
+    agent._inject_fresh_context(chat_ctx)
+
+    system_text = " ".join(
+        item.text_content or ""
+        for item in chat_ctx.items
+        if item.role == "system"
+    )
+    assert "location: Hyderabad" in system_text
+    assert "Next missing field to collect: budget_rupees" in system_text
 
 
 # ── Test 12: Bounded duplicate tracking ──────────────────────────────────────

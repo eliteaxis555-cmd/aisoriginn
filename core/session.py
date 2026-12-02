@@ -122,6 +122,25 @@ class ConversationSession:
         self.stage: str = "greeting"
         self.next_missing_field: Optional[str] = None
 
+        # What the agent said last, so the extraction LLM can resolve short
+        # answers such as "అవును" / "yes" against the question that was asked.
+        self.last_question: str = ""
+
+        # A goodbye detected asynchronously (e.g. by LLM extraction) that the
+        # next policy pass should honour even if regex missed it.
+        self.pending_goodbye: bool = False
+
+        # Loop breaker: how many times we have asked for the same field, and
+        # fields we gave up on after the cap (so the call cannot loop forever).
+        self.field_attempts: dict[str, int] = {}
+        self.skipped_fields: set[str] = set()
+
+        # Speculative facts extracted from PARTIAL transcripts. They are never
+        # committed to AgentFacts; they only enrich the prompt for the in-flight
+        # preemptive reply so it asks the right next question without waiting.
+        self.speculative_facts: dict[str, object] = {}
+        self.speculative_turn_id: int = -1
+
         log.info("session.created", session_id=session_id)
 
     # --------------------------------------------------------------------------
@@ -186,6 +205,27 @@ class ConversationSession:
         )
         return record
 
+    def set_turn_timing(self, turn_id: int, start_ms: float, end_ms: float) -> bool:
+        """
+        Replaces a turn's provisional timing with the real speech start/end taken
+        from LiveKit's user-message metrics. Returns True when the turn was found.
+
+        The pipeline commits a turn before the SDK's metrics are attached, so the
+        initial timestamps are only a placeholder.
+        """
+        for record in reversed(self._all_turns):
+            if record.turn_id == turn_id:
+                record.timestamp_start_ms = start_ms
+                record.timestamp_end_ms = end_ms
+                log.debug(
+                    "session.turn_timing_updated",
+                    turn_id=turn_id,
+                    duration_ms=round(max(0.0, end_ms - start_ms), 1),
+                )
+                return True
+        log.warning("session.turn_timing_missing", turn_id=turn_id)
+        return False
+
     @property
     def recent_turns(self) -> list[TurnRecord]:
         """Returns the last few turns (safe to send to AI prompt without exceeding limits)."""
@@ -195,17 +235,25 @@ class ConversationSession:
     # Updating Facts & Recording Corrections
     # --------------------------------------------------------------------------
 
-    def update_fact(self, field: str, new_value: object, raw_text: str = "") -> None:
+    def update_fact(
+        self,
+        field: str,
+        new_value: object,
+        raw_text: str = "",
+        turn_id: Optional[int] = None,
+    ) -> None:
         """
         Updates a customer requirement (e.g. location = 'Guntur').
         If this field already had a value, it logs a correction so we can see what changed.
+        turn_id lets a background extraction attribute the correction to the turn
+        where the caller actually said it, not the turn where it finished.
         """
         old_value = getattr(self.facts, field, None)
 
         # If changing an existing value, record the correction
         if old_value is not None and old_value != new_value:
             correction = CorrectionEntry(
-                turn_id=self._current_turn_id,
+                turn_id=turn_id if turn_id is not None else self._current_turn_id,
                 field=field,
                 old_value=old_value,
                 new_value=new_value,
@@ -233,6 +281,55 @@ class ConversationSession:
         )
         self.stage = new_stage
         self.next_missing_field = next_missing
+
+    # --------------------------------------------------------------------------
+    # Loop Protection
+    # --------------------------------------------------------------------------
+    def register_field_attempt(self, field: str) -> int:
+        """Counts how many times the agent has asked for the same missing field."""
+        self.field_attempts[field] = self.field_attempts.get(field, 0) + 1
+        return self.field_attempts[field]
+
+    def reset_field_attempts(self, field: str) -> None:
+        """A field was answered; clear its retry counter."""
+        self.field_attempts.pop(field, None)
+
+    def skip_field(self, field: str) -> None:
+        """
+        Give up on a field after the clarification cap. The call continues to
+        the next question instead of looping on the same one forever.
+        """
+        self.skipped_fields.add(field)
+        log.warning(
+            "session.field_skipped_after_retries",
+            field=field,
+            attempts=self.field_attempts.get(field, 0),
+        )
+
+    def is_field_skipped(self, field: str) -> bool:
+        return field in self.skipped_fields
+
+    # --------------------------------------------------------------------------
+    # Speculative (partial-transcript) facts
+    # --------------------------------------------------------------------------
+    def set_speculative_facts(self, turn_id: int, facts: dict[str, object]) -> None:
+        """Stores provisional facts for the pending turn (never committed)."""
+        if turn_id != self.speculative_turn_id:
+            self.speculative_facts = {}
+            self.speculative_turn_id = turn_id
+        self.speculative_facts.update(
+            {key: value for key, value in facts.items() if value is not None}
+        )
+
+    def speculative_for_turn(self, turn_id: int) -> dict[str, object]:
+        """Returns speculative facts only when they belong to this turn."""
+        if self.speculative_turn_id != turn_id:
+            return {}
+        return dict(self.speculative_facts)
+
+    def clear_speculative_facts(self) -> None:
+        self.speculative_facts = {}
+        self.speculative_turn_id = -1
 
     # --------------------------------------------------------------------------
     # Formats memory for the AI Prompt

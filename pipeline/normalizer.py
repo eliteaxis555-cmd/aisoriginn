@@ -43,9 +43,12 @@ class ExtractionResult:
     location: Optional[str] = None            # Canonical city name (e.g. "Vijayawada")
     property_type: Optional[str] = None       # "flat", "villa", "plot", etc.
     bedrooms: Optional[int] = None            # 2, 3, 4 bedrooms
+    timeline: Optional[str] = None            # "immediate", "3_months", "1_year", etc.
     opted_out: Optional[bool] = None          # True if caller said "don't call" or "not interested"
+    goodbye: Optional[bool] = None            # True if caller said "bye" / "బై" / "goodbye"
     consent: Optional[bool] = None            # True if caller agreed to WhatsApp / contact
     needs_clarification: list[str] = field(default_factory=list)  # Any vague fields
+    source: str = "regex"                     # "regex" | "llm" | "merged" (for audit)
 
 
 # ------------------------------------------------------------------------------
@@ -56,12 +59,32 @@ _LOCATION_ALIASES: dict[str, list[str]] = {
     "Vijayawada": ["vijayawada", "vijayavada", "vijywada", "విజయవాడ"],
     "Guntur":     ["guntur", "gunthur", "గుంటూరు"],
     "Hyderabad":  ["hyderabad", "hyd", "hyderbad", "హైదరాబాద్"],
+    "Secunderabad": ["secunderabad", "secbad", "సికింద్రాబాద్"],
     "Amaravati":  ["amaravati", "amravati", "అమరావతి"],
     "Tirupati":   ["tirupati", "tirupathi", "తిరుపతి"],
-    "Visakhapatnam": ["visakhapatnam", "vizag", "vishakhapatnam", "విశాఖపట్నం"],
+    "Visakhapatnam": ["visakhapatnam", "vizag", "vishakhapatnam", "విశాఖపట్నం", "వైజాగ్", "విజాగ్", "విశాఖ"],
     "Rajahmundry": ["rajahmundry", "rajamahendravaram", "రాజమహేంద్రవరం"],
     "Nellore":    ["nellore", "నెల్లూరు"],
     "Kurnool":    ["kurnool", "కర్నూలు"],
+    "Warangal":   ["warangal", "వరంగల్"],
+    "Karimnagar": ["karimnagar", "కరీంనగర్"],
+    "Nizamabad":  ["nizamabad", "నిజామాబాద్"],
+    "Khammam":    ["khammam", "ఖమ్మం"],
+    "Ongole":     ["ongole", "ఒంగోలు"],
+    "Anantapur":  ["anantapur", "ananthapur", "అనంతపురం"],
+    "Kadapa":     ["kadapa", "cuddapah", "కడప"],
+    "Chittoor":   ["chittoor", "chittur", "చిత్తూరు"],
+    "Eluru":      ["eluru", "ఏలూరు"],
+    "Bhimavaram": ["bhimavaram", "భీమవరం"],
+    "Kakinada":   ["kakinada", "కాకినాడ"],
+    "Srikakulam": ["srikakulam", "శ్రీకాకుళం"],
+    "Vizianagaram": ["vizianagaram", "vizayanagaram", "విజయనగరం"],
+    "Mahbubnagar": ["mahbubnagar", "mahabubnagar", "మహబూబ్‌నగర్"],
+    "Nalgonda":   ["nalgonda", "నల్గొండ"],
+    "Medak":      ["medak", "మెదక్"],
+    "Adilabad":   ["adilabad", "ఆదిలాబాద్"],
+    "Siddipet":   ["siddipet", "సిద్దిపేట"],
+    "Nandyal":    ["nandyal", "నంద్యాల"],
 }
 
 # Inverted dictionary so looking up "vizag" immediately returns "Visakhapatnam"
@@ -133,13 +156,120 @@ for canonical, aliases in _PROPERTY_TYPES.items():
 # Regex pattern for bedroom count: e.g. "2bhk", "3 BHK", "4 bhk"
 _BHK_PATTERN = re.compile(r"(\d)\s*bhk", re.IGNORECASE)
 
-# Words indicating customer agreement or disagreement:
-_YES_TOKENS = {"అవును", "సరే", "yes", "yeah", "ok", "okay", "sure", "ha", "haa"}
-_NO_TOKENS  = {"వద్దు", "లేదు", "no", "nope", "not interested", "cancel"}
-_OPT_OUT_TOKENS = {
-    "వద్దు", "చాలు", "stop", "not interested", "remove",
-    "unsubscribe", "do not call", "don't call",
-}
+# ------------------------------------------------------------------------------
+# Timeline aliases — "when do you want to buy?"
+# ------------------------------------------------------------------------------
+# Longest/most specific phrases must come first ("3 months" before "months").
+_TIMELINE_ALIASES: list[tuple[str, list[str]]] = [
+    ("immediate", ["immediately", "asap", "as soon as possible", "right now", "now itself",
+                   "ఇప్పుడే", "వెంటనే", "తక్షణమే", "ఇప్పుడు"]),
+    ("3_months",  ["3 months", "three months", "మూడు నెలలు", "మూడు నెలల్లో", "3 నెలలు", "3 నెలల్లో"]),
+    ("6_months",  ["6 months", "six months", "ఆరు నెలలు", "ఆరు నెలల్లో", "6 నెలలు", "6 నెలల్లో"]),
+    ("1_year",    ["1 year", "one year", "12 months", "ఒక సంవత్సరం", "సంవత్సరం", "సంవత్సరంలో", "ఏడాదిలో", "1 సంవత్సరం"]),
+    ("1_month",   ["1 month", "one month", "30 days", "30 డేస్", "30 రోజులు",
+                   "ఒక నెల", "ఒక నెలలో", "1 నెల", "1 నెలలో"]),
+]
+
+# Canonical values accepted from the regex extractor and the LLM extractor.
+VALID_TIMELINES = {"immediate", "1_month", "3_months", "6_months", "1_year"}
+VALID_PROPERTY_TYPES = {"flat", "villa", "independent_house", "plot", "gated_community"}
+
+
+def canonicalize_location(value: str) -> Optional[str]:
+    """Maps a city spelling/nickname to its canonical English name, or None."""
+    if not value:
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip().lower()
+    if cleaned in _ALIAS_TO_CANONICAL:
+        return _ALIAS_TO_CANONICAL[cleaned]
+
+    # Try a whole-word alias first, then a substring (STT often adds suffixes).
+    tokens = re.findall(r"[\w\u0C00-\u0C7F]+", cleaned)
+    for token in tokens:
+        if token in _ALIAS_TO_CANONICAL:
+            return _ALIAS_TO_CANONICAL[token]
+    for alias, canonical in _ALIAS_TO_CANONICAL.items():
+        if len(alias) >= 4 and alias in cleaned:
+            return canonical
+    return None
+
+
+def canonicalize_property_type(value: str) -> Optional[str]:
+    """Maps a property synonym to flat/villa/independent_house/plot/gated_community."""
+    if not value:
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip().lower()
+    if cleaned in VALID_PROPERTY_TYPES:
+        return cleaned
+    if cleaned in _PROP_ALIAS_MAP:
+        return _PROP_ALIAS_MAP[cleaned]
+    for alias, canonical in _PROP_ALIAS_MAP.items():
+        if len(alias) >= 4 and alias in cleaned:
+            return canonical
+    return None
+
+
+def canonicalize_timeline(value: str) -> Optional[str]:
+    """Maps a timeline phrase to immediate / 1_month / 3_months / 6_months / 1_year."""
+    if not value:
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip().lower()
+    if cleaned in VALID_TIMELINES:
+        return cleaned
+    for canonical, aliases in _TIMELINE_ALIASES:
+        for alias in aliases:
+            if alias.isascii():
+                # Word boundaries prevent "now" matching "know" and
+                # "1 month" matching "11 months".
+                if re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", cleaned):
+                    return canonical
+            elif alias in cleaned:
+                return canonical
+    return None
+
+_CONSENT_QUESTION_MARKERS = (
+    "call", "contact", "whatsapp", "phone",
+    "సంప్రద", "కాల్", "ఫోన్",
+)
+
+
+def is_consent_question(text: str) -> bool:
+    """True when the question is about contacting/calling the customer."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in _CONSENT_QUESTION_MARKERS)
+
+
+def contains_phrase(text: str, phrase: str) -> bool:
+    """ASCII phrases match as whole words; Telugu phrases match as substrings."""
+    if not phrase:
+        return False
+    if phrase.isascii():
+        return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text) is not None
+    return phrase in text
+
+
+# Words indicating customer agreement or disagreement. These are checked as
+# whole words/phrases, never as substrings: "yes" must not match "yesterday",
+# and "ha" (a filler) is deliberately NOT a "yes".
+_YES_TOKENS = (
+    "అవును", "అవునండి", "సరే", "తప్పకుండా",
+    "yes", "yeah", "ok", "okay", "sure", "no problem",
+)
+_NO_TOKENS = ("వద్దు", "లేదు", "no", "nope", "not really")
+
+# Opt-out is a legal/CRM action: it must be an EXPLICIT request, never a plain
+# "no" or a stray word like "stop" (as in "near the bus stop").
+OPT_OUT_PHRASES = (
+    "stop calling", "stop calling me", "do not call", "don't call", "dont call",
+    "not interested", "remove me", "remove my number", "unsubscribe",
+    "cancel my number", "cancel my registration",
+    "కాల్ చేయవద్దు", "కాల్ చేయకండి", "మళ్ళీ కాల్ చేయవద్దు",
+    "ఆసక్తి లేదు", "ఆసక్తి లేదు అండి",
+)
+_GOODBYE_PATTERN = re.compile(
+    r"(?:^|[\s,.!?])(bye(?:\s+bye)?|goodbye|good\s+bye|బై(?:\s+బై)?|ఉంటాను|ఉంటానండి|కాల్\s+కట్)(?=$|[\s,.!?])",
+    re.IGNORECASE,
+)
 
 
 # ------------------------------------------------------------------------------
@@ -168,10 +298,19 @@ class Normalizer:
         )
         return raw_text, normalized_text
 
-    def extract(self, normalized_text: str) -> ExtractionResult:
+    def extract(
+        self,
+        normalized_text: str,
+        expected_field: Optional[str] = None,
+        use_stage_fallback: bool = True,
+    ) -> ExtractionResult:
         """
         Extracts structured data (budget, city, bedrooms, opt-out) from the cleaned text.
         Only called AFTER the customer has finished speaking.
+
+        expected_field: the slot the agent just asked about. It enables a very
+        conservative stage-aware fallback (e.g. "3, 3." -> bedrooms=3) so a
+        short answer cannot cause a clarification loop.
         """
         result = ExtractionResult()
 
@@ -179,8 +318,60 @@ class Normalizer:
         result.location      = self._extract_location(normalized_text)
         result.property_type = self._extract_property_type(normalized_text)
         result.bedrooms      = self._extract_bedrooms(normalized_text)
+        result.timeline      = self._extract_timeline(normalized_text)
+
+        if (
+            use_stage_fallback
+            and result.bedrooms is None
+            and expected_field == "bedrooms"
+            and len(normalized_text.split()) <= 6
+        ):
+            # "3", "3, 3.", "3 bedrooms" after "how many bedrooms?".
+            # Require either a pure number or an explicit bedroom word so
+            # "3 years" is not misread as 3 bedrooms.
+            pure_number = re.sub(r"[\s,.\-]+", "", normalized_text).isdigit()
+            bedroom_word = re.search(
+                r"bhk|bed\s*room|bedroom|బెడ్|రూమ్", normalized_text, re.IGNORECASE
+            )
+            if pure_number or bedroom_word:
+                matches = set(
+                    re.findall(r"(?<!\d)(10|[1-9])(?!\d)", normalized_text)
+                )
+                if len(matches) == 1:
+                    result.bedrooms = int(next(iter(matches)))
+                    log.info(
+                        "normalizer.stage_fallback",
+                        field="bedrooms",
+                        value=result.bedrooms,
+                    )
+
+        budget_candidate = normalized_text.strip().strip(".,!? ")
+        if (
+            use_stage_fallback
+            and result.budget_rupees is None
+            and expected_field == "budget_rupees"
+            and re.fullmatch(r"[\s,\d]+", budget_candidate) is not None
+        ):
+            # The budget question explicitly asks "in lakhs", so a PURE bare
+            # number like "50" means 50 lakhs. Do not guess "1.5" or "2 years".
+            matches = set(re.findall(r"(?<!\d)(\d{1,3})(?!\d)", budget_candidate))
+            if len(matches) == 1:
+                lakhs = int(next(iter(matches)))
+                if 1 <= lakhs <= 999:
+                    result.budget_rupees = float(lakhs * 100_000)
+                    log.info(
+                        "normalizer.stage_fallback",
+                        field="budget_rupees",
+                        value=result.budget_rupees,
+                        interpreted_as="lakhs",
+                    )
         result.opted_out     = self._detect_opt_out(normalized_text)
-        result.consent       = self._detect_consent(normalized_text)
+        result.goodbye       = self._detect_goodbye(normalized_text)
+        # Consent is only meaningful when we actually asked the consent
+        # question. Scanning every turn for "yes"/"no" produces false positives
+        # ("yesterday...", "what is the budget", "no problem").
+        if expected_field == "consent":
+            result.consent = self._detect_consent(normalized_text)
 
         log.info(
             "normalizer.extraction_result",
@@ -188,7 +379,9 @@ class Normalizer:
             location=result.location,
             property_type=result.property_type,
             bedrooms=result.bedrooms,
+            timeline=result.timeline,
             opted_out=result.opted_out,
+            source=result.source,
         )
         return result
 
@@ -209,35 +402,52 @@ class Normalizer:
 
     def _extract_location(self, text: str) -> Optional[str]:
         """Checks if any recognized city name or Telugu spelling is in the sentence."""
-        lower = text.lower()
-        for alias, canonical in _ALIAS_TO_CANONICAL.items():
-            if alias in lower:
-                log.debug("normalizer.location_matched", alias=alias, canonical=canonical)
-                return canonical
-        return None
+        canonical = canonicalize_location(text)
+        if canonical:
+            log.debug("normalizer.location_matched", canonical=canonical)
+        return canonical
 
     def _extract_property_type(self, text: str) -> Optional[str]:
         """Checks for property words like 'flat', 'apartment', 'villa', or 'plot'."""
-        lower = text.lower()
-        for alias, canonical in _PROP_ALIAS_MAP.items():
-            if alias in lower:
-                return canonical
-        return None
+        return canonicalize_property_type(text)
 
     def _extract_bedrooms(self, text: str) -> Optional[int]:
         """Checks for '2bhk', '3 BHK', '4bhk' and returns the number 2, 3, or 4."""
         match = _BHK_PATTERN.search(text)
         if match:
-            return int(match.group(1))
+            bedrooms = int(match.group(1))
+            if 1 <= bedrooms <= 10:
+                return bedrooms
         return None
 
+    def _extract_timeline(self, text: str) -> Optional[str]:
+        """Detects purchase timeline phrases in Telugu/English."""
+        return canonicalize_timeline(text)
+
     def _detect_opt_out(self, text: str) -> Optional[bool]:
-        """Detects if caller said 'not interested', 'stop calling', or 'వద్దు'."""
+        """
+        Detects an EXPLICIT opt-out. A plain "no"/"వద్దు" is not an opt-out, and
+        "stop" alone is not either ("near the bus stop"). This prevents the agent
+        from hanging up on a valid lead.
+        """
         lower = text.lower()
-        for token in _OPT_OUT_TOKENS:
-            if token in lower:
-                log.info("normalizer.opt_out_detected", matched_token=token)
+        for phrase in OPT_OUT_PHRASES:
+            if contains_phrase(lower, phrase):
+                # Do not log the raw Telugu phrase: some Windows consoles use
+                # cp1252 and would raise UnicodeEncodeError while logging.
+                log.info(
+                    "normalizer.opt_out_detected",
+                    matched_phrase=phrase if phrase.isascii() else "telugu_opt_out",
+                )
                 return True
+        return None
+
+    def _detect_goodbye(self, text: str) -> Optional[bool]:
+        """Detects explicit caller farewells such as 'bye', 'బై', or 'goodbye'."""
+        match = _GOODBYE_PATTERN.search(text)
+        if match:
+            log.info("normalizer.goodbye_detected", matched=True)
+            return True
         return None
 
     def _detect_consent(self, text: str) -> Optional[bool]:
@@ -245,10 +455,11 @@ class Normalizer:
         lower = text.lower()
         if self._detect_opt_out(text):
             return False
+        # Check the explicit positive phrase first so "no problem" is yes.
         for token in _YES_TOKENS:
-            if token in lower:
+            if contains_phrase(lower, token):
                 return True
         for token in _NO_TOKENS:
-            if token in lower:
+            if contains_phrase(lower, token):
                 return False
         return None

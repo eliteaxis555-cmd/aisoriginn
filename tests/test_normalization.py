@@ -129,7 +129,8 @@ def test_location_alias_to_canonical(norm, text, expected_location):
 @pytest.mark.parametrize("text", [
     "not interested",
     "stop calling me",
-    "వద్దు",
+    "ఆసక్తి లేదు",
+    "కాల్ చేయవద్దు",
     "do not call",
     "unsubscribe",
 ])
@@ -139,6 +140,17 @@ def test_opt_out_detection(norm, text):
     assert result.opted_out is True, (
         f"Opt-out text '{text}' was not detected as opted_out"
     )
+
+
+@pytest.mark.parametrize("text", [
+    "వద్దు",              # plain "no" — a valid answer, not an opt-out
+    "no",
+    "near the bus stop",  # "stop" alone must not end the call
+])
+def test_plain_no_is_not_opt_out(norm, text):
+    _, normalized = norm.process(text)
+    result = norm.extract(normalized)
+    assert result.opted_out is None
 
 
 # ── Test 6: No budget extracted from ambiguous text ─────────────────

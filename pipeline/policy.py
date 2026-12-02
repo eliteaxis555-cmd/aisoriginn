@@ -21,14 +21,23 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional
 import structlog
 
 from core.session import ConversationSession, AgentFacts
+from pipeline.normalizer import is_consent_question
 
 log = structlog.get_logger(__name__)
+
+# Safety net: if the same field is asked this many times without a usable
+# answer, skip it and continue the qualification instead of looping forever.
+# The LLM extractor should make this rare; it exists for noisy phone audio.
+MAX_FIELD_CLARIFICATIONS = max(
+    1, int(os.environ.get("MAX_FIELD_CLARIFICATIONS", "3"))
+)
 
 
 # ------------------------------------------------------------------------------
@@ -82,9 +91,25 @@ _Q_CLARIFY_LOCATION = (
 _GOODBYE_OPT_OUT = (
     "అర్థమైంది. మీ సమయానికి ధన్యవాదాలు. మళ్ళీ అవసరమైతే తప్పకుండా సంప్రదించండి. నమస్కారం."
 )
+_GOODBYE_POLITE = (
+    "ధన్యవాదాలు అండి. మళ్ళీ అవసరమైతే తప్పకుండా సంప్రదించండి. నమస్కారం."
+)
 _CONFIRM_HANDOFF = (
     "మీ వివరాలు నమోదు చేసాం. మా ఏజెంట్ త్వరలో మీకు సంప్రదిస్తారు. ధన్యవాదాలు!"
 )
+
+# Markers that mean the caller is asking US something, not answering.
+_QUESTION_MARKERS = (
+    "ఏమిటి", "ఏది", "ఎక్కడ", "ఎలా", "ఎందుకు", "ఉన్నాయా", "చెప్పండి",
+    "what", "which", "where", "how", "why", "who", "tell me", "explain",
+    "is there", "are there", "do you", "could you", "would you", "have you",
+)
+
+
+def is_customer_question(text: str) -> bool:
+    """True when the caller is asking a question rather than giving an answer."""
+    lowered = (text or "").lower()
+    return "?" in lowered or any(marker in lowered for marker in _QUESTION_MARKERS)
 
 
 # ------------------------------------------------------------------------------
@@ -127,25 +152,29 @@ class PolicySelector:
                 next_stage="ended",
             )
 
+        # Rule 1b: Explicit Goodbye Check (Caller said "bye" / "బై" / "goodbye").
+        # pending_goodbye can be set asynchronously by LLM extraction.
+        if getattr(extraction, "goodbye", None) or session.pending_goodbye:
+            log.info("policy.caller_goodbye", from_llm=session.pending_goodbye)
+            return PolicyDecision(
+                mode=ResponseMode.PYTHON_DIRECT,
+                direct_text=_GOODBYE_POLITE,
+                next_stage="ended",
+            )
+
         # Rule 2: Save any newly mentioned facts to session
         self._apply_extraction(session, extraction)
 
         # Rule 2b: Question Detection (Did the caller ask an open-ended question?)
         # If the caller is asking something (e.g., "Which areas are good?", "Do you have flats?"),
         # we delegate to OpenRouter LLM to answer naturally rather than rigidly pushing the script.
+        # This must run BEFORE the loop counter: a caller asking a question has not
+        # failed to answer the pending slot.
         user_query = ""
         if session.recent_turns:
             user_query = session.recent_turns[-1].normalized_transcript.lower()
 
-        is_question = (
-            "?" in user_query
-            or any(q in user_query for q in [
-                "ఏమిటి", "ఏది", "ఎక్కడ", "ఎలా", "ఎందుకు", "ఉన్నాయా", "చెప్పండి",
-                "what", "which", "where", "how", "why", "who", "tell me", "explain", "is there", "are there"
-            ])
-        )
-
-        if is_question:
+        if is_customer_question(user_query):
             log.info("policy.customer_question_detected", query=user_query[:50])
             return PolicyDecision(
                 mode=ResponseMode.LLM_GENERATE,
@@ -153,10 +182,38 @@ class PolicySelector:
                 next_stage=session.stage,
             )
 
+        # Rule 2c: Loop protection. The field we asked last turn is still
+        # missing? Count the attempt, and after the cap skip it so the call
+        # cannot get stuck repeating the same question.
+        asked_field = session.next_missing_field
+        if asked_field:
+            if getattr(extraction, asked_field, None) is not None:
+                session.reset_field_attempts(asked_field)
+            else:
+                attempts = session.register_field_attempt(asked_field)
+                log.info(
+                    "policy.field_attempt",
+                    field=asked_field,
+                    attempts=attempts,
+                    cap=MAX_FIELD_CLARIFICATIONS,
+                )
+                if attempts >= MAX_FIELD_CLARIFICATIONS:
+                    session.skip_field(asked_field)
+
+        # Any other field the caller volunteered on this turn resets its own
+        # retry counter (e.g. they answered BHK while we were asking budget).
+        for field in self.FACT_COLLECTION_ORDER:
+            if getattr(extraction, field, None) is not None:
+                session.reset_field_attempts(field)
+
         # Rule 3: Clarify an unrecognized answer to the field currently being collected.
         # Recent turns contain caller transcripts, not agent speech; session.stage
         # is the reliable indicator of which qualification field is pending.
-        if extraction.budget_rupees is None and session.stage == "budget":
+        if (
+            extraction.budget_rupees is None
+            and session.stage == "budget"
+            and not session.is_field_skipped("budget_rupees")
+        ):
             log.info("policy.clarify_budget")
             return PolicyDecision(
                 mode=ResponseMode.PYTHON_DIRECT,
@@ -164,7 +221,11 @@ class PolicySelector:
                 next_stage="budget",
             )
 
-        if extraction.location is None and session.stage == "location":
+        if (
+            extraction.location is None
+            and session.stage == "location"
+            and not session.is_field_skipped("location")
+        ):
             log.info("policy.clarify_location")
             return PolicyDecision(
                 mode=ResponseMode.PYTHON_DIRECT,
@@ -173,7 +234,7 @@ class PolicySelector:
             )
 
         # Rule 4: Find the next missing question in our checklist
-        next_field = self._next_missing_field(facts)
+        next_field = self._next_missing_field(facts, session)
 
         if next_field is None:
             # All 6 questions answered! Wrap up and thank the customer
@@ -219,14 +280,44 @@ class PolicySelector:
             session.update_fact("property_type", extraction.property_type)
         if extraction.bedrooms is not None:
             session.update_fact("bedrooms", extraction.bedrooms)
-        if extraction.consent is not None:
-            session.update_fact("consent", extraction.consent)
+        if getattr(extraction, "timeline", None) is not None:
+            session.update_fact("timeline", extraction.timeline)
+
+        # Consent must only be recorded when the agent actually asked the
+        # consent question (or when correcting an existing consent value).
+        # "yes" anywhere else is not consent to be contacted.
+        consent_expected = (
+            session.stage == "consent"
+            or session.next_missing_field == "consent"
+            or session.facts.consent is not None
+        )
+        if extraction.consent is not None and consent_expected:
+            # A "yes" only counts if the question we actually asked was about
+            # being contacted. This prevents "yes" to "one month?" from being
+            # stored as consent. A "no" is always safe to record.
+            if (
+                extraction.consent is True
+                and not is_consent_question(session.last_question)
+            ):
+                log.warning(
+                    "policy.consent_ignored_question_mismatch",
+                    question_preview=(session.last_question or "")[:60],
+                )
+            else:
+                session.update_fact("consent", extraction.consent)
+
         if extraction.opted_out:
             session.update_fact("opted_out", True)
 
-    def _next_missing_field(self, facts: AgentFacts) -> Optional[str]:
-        """Scans the checklist to find the first fact that is still None."""
+    def _next_missing_field(
+        self,
+        facts: AgentFacts,
+        session: Optional[ConversationSession] = None,
+    ) -> Optional[str]:
+        """Scans the checklist for the first fact that is still None and not skipped."""
         for field in self.FACT_COLLECTION_ORDER:
+            if session is not None and session.is_field_skipped(field):
+                continue
             val = getattr(facts, field, None)
             if val is None:
                 return field

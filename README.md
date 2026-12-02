@@ -124,6 +124,67 @@ python scripts/view_call_logs.py --export-csv
 
 ---
 
+## Async LLM Fact Extraction
+
+Regex is still the fast path (instant, deterministic). A small Groq JSON-mode
+call fills its gaps in the background so unusual Telugu/Tanglish answers do not
+cause the agent to repeat the same question.
+
+How the latency budget works:
+
+- **Preemptive generation starts from the partial transcript.** The preemptive
+  flow itself is untouched (same stable partial, same Groq call, same
+  scheduling). Only the partial-vs-final comparison is hybrid:
+  - simple qualification answer + identical explicit facts → keep the early
+    reply (filler words, “um”, repetitions do not force a rewrite);
+  - question, personal talk, negation, condition, correction, or changed fact →
+    fall back to the original word-for-word check and regenerate from the
+    **full** transcript if needed.
+  - This is installed as a narrow replacement for LiveKit's
+    `_transcripts_equivalent` at entrypoint; it does not change how preemptive
+    generation is produced or played.
+- Partial transcripts are scanned with the same instant regex, and those
+  speculative facts are injected into the in-flight preemptive LLM call by
+  `Agent.llm_node()`. The reply therefore asks the correct next question without
+  waiting for the final transcript.
+- **Zero wait on the reply path by default** (`LLM_EXTRACTION_GRACE_MS=0`). The
+  background Groq extraction still runs and merges its result for the next turn.
+- The LLM writes every normal reply. There are no scripted qualification replies;
+  the only fixed lines are the opt-out/goodbye safety path.
+- The LLM context is injected at request time, not by mutating the turn context,
+  so LiveKit's preemptive generation is never invalidated.
+- Safety net: after `MAX_FIELD_CLARIFICATIONS` identical attempts, the field is
+  skipped and the call moves on instead of looping forever.
+
+```bash
+# Disable without touching code
+LLM_EXTRACTION_ENABLED=false
+
+# 0 = never block the reply (recommended). Raise only if you accept the wait.
+LLM_EXTRACTION_GRACE_MS=0
+LLM_EXTRACTION_TIMEOUT_MS=2500
+
+# Per-call isolation / concurrency
+LLM_EXTRACTION_MAX_INFLIGHT=2
+```
+
+Every extraction is evidence-grounded: a field is accepted only if the model
+quotes the caller's exact words and the quote is actually present. Values are
+canonicalized from the quote (e.g. `విజాగ్` → Visakhapatnam, `50 లక్షలు` →
+₹5,000,000), so a model geography/number mistake cannot poison the lead.
+
+Per-turn observability in the call log:
+
+```
+llm_extraction_used        true/false
+llm_extraction_ms          background call duration
+llm_extraction_wait_ms     time actually spent on the reply path
+llm_extraction_fields      fields accepted
+llm_extraction_rejected    fields rejected by validation
+```
+
+---
+
 ## Phase 1 Exit Checklist
 
 Before moving to Phase 2, all of these must pass:

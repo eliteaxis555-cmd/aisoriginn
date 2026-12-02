@@ -24,7 +24,7 @@ from typing import Any, Optional
 import structlog
 
 from core.session import ConversationSession
-from telemetry.latency import LatencyTracker, Stage
+from telemetry.latency import LatencyTracker, percentile, Stage
 
 log = structlog.get_logger(__name__)
 
@@ -90,13 +90,24 @@ class CallLogger:
             "mode": mode,
         }
 
-    def record_turn_streaming_metrics(self, turn_id: int, **metrics: Any) -> None:
-        """Merges streaming, preemptive, EOU, LLM, and TTS metrics for a turn."""
+    def record_turn_streaming_metrics(
+        self,
+        turn_id: int,
+        overwrite: bool = True,
+        **metrics: Any,
+    ) -> None:
+        """
+        Merges streaming, preemptive, EOU, LLM, and TTS metrics for a turn.
+
+        overwrite=False keeps values already recorded from an authoritative source
+        (e.g. real speech start/stop from the SDK) instead of replacing them with
+        late-arriving metrics that may belong to a different preemptive turn.
+        """
         if turn_id <= 0:
             return
         entry = self._turn_streaming_metrics.setdefault(turn_id, {})
         for k, v in metrics.items():
-            if v is not None:
+            if v is not None and (overwrite or k not in entry):
                 entry[k] = v
 
     def increment_turn_streaming_counter(self, turn_id: int, key: str, amount: int = 1) -> None:
@@ -177,7 +188,9 @@ class CallLogger:
                 "agent_response": agent_text,
                 "response_mode": response_mode,
                 "latency_breakdown": latency_report.get("intervals_ms", {}),
+                "pipeline_ms": latency_report.get("pipeline_ms", {}),
                 "e2e_latency_ms": latency_report.get("intervals_ms", {}).get("e2e_turn_end__first_audio"),
+                "e2e_source": latency_report.get("e2e_source", "events"),
                 "streaming_metrics": self._turn_streaming_metrics.get(tid, {}),
             })
 
@@ -225,8 +238,14 @@ class CallLogger:
             "total_turns": len(turns_data),
             "preemptive_cancelled_attempts": preemptive_cancels,
             "avg_llm_ttft_ms": round(sum(llm_ttfts) / len(llm_ttfts), 1) if llm_ttfts else None,
+            "p50_llm_ttft_ms": percentile(llm_ttfts, 50),
+            "p95_llm_ttft_ms": percentile(llm_ttfts, 95),
             "avg_tts_ttfb_ms": round(sum(tts_ttfbs) / len(tts_ttfbs), 1) if tts_ttfbs else None,
+            "p50_tts_ttfb_ms": percentile(tts_ttfbs, 50),
+            "p95_tts_ttfb_ms": percentile(tts_ttfbs, 95),
             "avg_eou_delay_ms": round(sum(eou_delays) / len(eou_delays), 1) if eou_delays else None,
+            "p50_eou_delay_ms": percentile(eou_delays, 50),
+            "p95_eou_delay_ms": percentile(eou_delays, 95),
             "total_prompt_tokens": total_prompt_toks,
             "total_cached_tokens": total_cached_toks,
         }
@@ -277,9 +296,8 @@ class CallLogger:
             f"  • Opted Out     : {'YES' if facts['opted_out'] else 'No'}",
             "-" * 78,
             "LATENCY PERFORMANCE (Phase 1 Target: <1000ms):",
-            f"  • Avg E2E Delay : {lat.get('avg_e2e_ms', 'N/A')} ms",
-            f"  • Min E2E Delay : {lat.get('min_e2e_ms', 'N/A')} ms",
-            f"  • Max E2E Delay : {lat.get('max_e2e_ms', 'N/A')} ms",
+            f"  • Avg / P50 / P95 E2E : {lat.get('avg_e2e_ms', 'N/A')} / {lat.get('p50_e2e_ms', 'N/A')} / {lat.get('p95_e2e_ms', 'N/A')} ms",
+            f"  • Min / Max E2E       : {lat.get('min_e2e_ms', 'N/A')} / {lat.get('max_e2e_ms', 'N/A')} ms",
         ]
 
         ss = call_data.get("streaming_summary") or {}
@@ -288,9 +306,9 @@ class CallLogger:
                 "-" * 78,
                 "LIVE-STREAMING & PREEMPTIVE METRICS:",
                 f"  • Preemptive Hits      : {ss.get('preemptive_hits', 0)} / {ss.get('total_turns', 0)} turns (cancelled: {ss.get('preemptive_cancelled_attempts', 0)})",
-                f"  • Avg EOU Wait         : {ss.get('avg_eou_delay_ms', 'N/A')} ms",
-                f"  • Avg Groq LLM TTFT    : {ss.get('avg_llm_ttft_ms', 'N/A')} ms",
-                f"  • Avg Cartesia TTFB    : {ss.get('avg_tts_ttfb_ms', 'N/A')} ms",
+                f"  • EOU Wait (Avg/P50/95): {ss.get('avg_eou_delay_ms', 'N/A')} / {ss.get('p50_eou_delay_ms', 'N/A')} / {ss.get('p95_eou_delay_ms', 'N/A')} ms",
+                f"  • Groq TTFT (Avg/P50/95): {ss.get('avg_llm_ttft_ms', 'N/A')} / {ss.get('p50_llm_ttft_ms', 'N/A')} / {ss.get('p95_llm_ttft_ms', 'N/A')} ms",
+                f"  • Cartesia TTFB (Avg/P50/95): {ss.get('avg_tts_ttfb_ms', 'N/A')} / {ss.get('p50_tts_ttfb_ms', 'N/A')} / {ss.get('p95_tts_ttfb_ms', 'N/A')} ms",
                 f"  • Prompt Cache Tokens  : {ss.get('total_cached_tokens', 0)} / {ss.get('total_prompt_tokens', 0)} cached",
             ])
 
@@ -316,6 +334,11 @@ class CallLogger:
             if t['caller_normalized_transcript'] != t['caller_raw_transcript']:
                 lines.append(f"    Caller (Normalized) : {t['caller_normalized_transcript']}")
             lines.append(f"    Agent [{t['response_mode']}] : {t['agent_response'] or '(Audio playout)'}")
+            if t.get("pipeline_ms"):
+                pm = t["pipeline_ms"]
+                metrics = [f"{k}={v}ms" for k, v in pm.items() if v is not None]
+                if metrics:
+                    lines.append(f"    Stage Durations     : {', '.join(metrics)}")
             if t.get("latency_breakdown"):
                 lb = t["latency_breakdown"]
                 metrics = [f"{k}={v}ms" for k, v in lb.items() if v is not None]

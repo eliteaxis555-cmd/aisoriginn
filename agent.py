@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from dataclasses import asdict, replace
 import logging
+import logging.handlers
 import os
 import sys
 import time
+from typing import Any, AsyncIterable, Optional
 import uuid
 from dotenv import load_dotenv
 import structlog
@@ -43,15 +46,39 @@ from livekit.agents import (
     cli,
     llm as lk_llm,
 )
+from livekit.agents.utils.audio import audio_frames_from_file
 from livekit.plugins import cartesia, openai, silero, soniox  # soniox kept for later
 
 # Internal Phase 1 modules (Normalizer, Policy, Session, Latency)
-from core.session import ConversationSession
-from pipeline.normalizer import Normalizer
-from pipeline.policy import PolicySelector, ResponseMode
+from core.session import AgentFacts, ConversationSession
+from pipeline.normalizer import Normalizer, ExtractionResult
+from pipeline.output_normalizer import stream_normalize_for_tts
+from pipeline.policy import PolicySelector, ResponseMode, is_customer_question
 from pipeline.context import ContextBuilder
-from telemetry.latency import LatencyTracker, Stage
+from pipeline.llm_extractor import (
+    FACT_FIELDS,
+    LLMExtractor,
+    merge_extraction_results,
+)
+from pipeline.extraction_manager import ExtractionOutcome, LLMExtractionManager
+from pipeline.preemptive_equivalence import hybrid_transcripts_equivalent
+from telemetry.latency import (
+    LatencyTracker,
+    Stage,
+    metric_first_audio_ms,
+    metric_first_token_ms,
+)
 from telemetry.call_logger import CallLogger
+
+# Windows consoles often default to cp1252. Telugu transcripts/replies in a log
+# call would then raise UnicodeEncodeError and abort the turn. UTF-8 with
+# errors="replace" keeps the call alive even on an old terminal.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 # Configure structured logging for clean terminal output
 structlog.configure(
@@ -68,6 +95,65 @@ structlog.configure(
 )
 
 log = structlog.get_logger(__name__)
+
+
+def _as_ms(value: Any) -> Optional[float]:
+    """Converts a LiveKit metrics value in seconds to milliseconds (None-safe)."""
+    if value is None:
+        return None
+    try:
+        return round(float(value) * 1000.0, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read a positive integer from the environment, falling back safely."""
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+def _install_hybrid_equivalence() -> None:
+    """
+    Replace ONLY LiveKit's partial-vs-final comparison with the hybrid check.
+
+    The preemptive flow itself is untouched: it still starts from the same
+    stable partial, calls Groq the same way, and plays/discards the reply the
+    same way. This only changes the "is the final transcript close enough to
+    keep the early reply?" decision.
+    """
+    try:
+        import livekit.agents.voice.agent_activity as _activity
+
+        if hasattr(_activity, "_transcripts_equivalent"):
+            _activity._transcripts_equivalent = hybrid_transcripts_equivalent
+            log.info("preemptive.equivalence_mode", mode="hybrid_facts")
+        else:
+            log.warning("preemptive.equivalence_patch_unavailable")
+    except Exception as exc:
+        log.warning("preemptive.equivalence_patch_failed", error=str(exc))
+
+
+# session.stage values -> AgentFacts field names
+_STAGE_TO_FIELD: dict[str, str] = {
+    "location": "location",
+    "budget": "budget_rupees",
+    "budget_rupees": "budget_rupees",
+    "property_type": "property_type",
+    "bedrooms": "bedrooms",
+    "timeline": "timeline",
+    "consent": "consent",
+}
+
 
 # Pre-recorded / Default welcome greeting in Telugu
 GREETING_TEXT = "నమస్కారం అండి! నేను మీ రియల్ ఎస్టేట్ అసిస్టెంట్ ని. మీకు ఎలాంటి ప్రాపర్టీ కావాలి?"
@@ -91,6 +177,7 @@ class TeluguRealEstateAgent(Agent):
         session_id: str,
         agent_session: AgentSession,
         call_logger: Optional[CallLogger] = None,
+        extraction_manager: Optional[LLMExtractionManager] = None,
     ) -> None:
         system_instructions = context_builder.build_system_prompt()
         super().__init__(instructions=system_instructions)
@@ -103,13 +190,319 @@ class TeluguRealEstateAgent(Agent):
         self._session_id = session_id
         self._agent_session = agent_session
         self._call_logger = call_logger
+        self._extraction_manager = extraction_manager
         self._processed_message_ids: deque[str] = deque(maxlen=128)
         self._active_response_turn_id: int = 0
+        # Which turn last wrote each fact. Prevents an old background extraction
+        # from overwriting a newer explicit answer.
+        self._fact_sources: dict[str, int] = {}
 
     def invalidate_active_turn(self) -> None:
         """Invalidates in-flight response generation on genuine caller interruption."""
         log.info("pipeline.turn_invalidated", previous_active_turn=self._active_response_turn_id)
         self._active_response_turn_id = -1
+
+    # --------------------------------------------------------------------------
+    # Background LLM extraction (regex is the fast path; this fills its gaps)
+    # --------------------------------------------------------------------------
+    def _update_speculative_facts(self, text: str, turn_id: int) -> None:
+        """
+        Extract facts from a PARTIAL transcript for the in-flight preemptive reply.
+
+        These are never committed to AgentFacts. They only enrich the next LLM
+        call so the preemptive reply asks the correct next question. No network,
+        no waiting, no preemptive invalidation.
+        """
+        extraction = self._normalizer.extract(
+            text,
+            self._expected_field(),
+            use_stage_fallback=False,
+        )
+        values = {
+            field: getattr(extraction, field, None)
+            for field in FACT_FIELDS
+            if getattr(extraction, field, None) is not None
+        }
+        if values:
+            self._session.set_speculative_facts(turn_id, values)
+            log.info(
+                "transcript.speculative_facts",
+                turn_id=turn_id,
+                fields=list(values),
+            )
+
+    def _start_background_extraction(self, turn_id: int, utterance: str) -> None:
+        """Start the extraction call immediately, without blocking the reply."""
+        manager = self._extraction_manager
+        if manager is None:
+            return
+        manager.start(
+            turn_id=turn_id,
+            # Raw text is intentional: the LLM handles Telugu/Tanglish better
+            # than the normalized copy, and raw is what the caller actually said.
+            utterance=utterance,
+            known_facts=asdict(self._session.facts),
+            last_question=self._session.last_question,
+        )
+
+    def _expected_field(self) -> Optional[str]:
+        """The field the agent asked about last turn (or the current stage)."""
+        return self._session.next_missing_field or _STAGE_TO_FIELD.get(self._session.stage)
+
+    def _should_wait_for_extraction(
+        self,
+        regex_extraction: ExtractionResult,
+        raw_text: str,
+    ) -> bool:
+        """
+        Only spend the grace window when the regex fast path missed the field we
+        just asked about. A regex hit is always 0ms added latency.
+        """
+        expected = self._expected_field()
+        if not expected:
+            return False
+        if getattr(regex_extraction, expected, None) is not None:
+            return False
+        # If the caller clearly answered a DIFFERENT slot (e.g. said "30 days"
+        # while we were on budget), waiting for the asked slot is pointless.
+        # Capture the volunteered field instantly instead of burning the grace.
+        if any(
+            getattr(regex_extraction, field, None) is not None
+            for field in FACT_FIELDS
+            if field != expected
+        ):
+            return False
+        if regex_extraction.opted_out or regex_extraction.goodbye:
+            return False
+        if is_customer_question(raw_text):
+            return False
+        return True
+
+    async def _maybe_enrich_extraction(
+        self,
+        turn_id: int,
+        regex_extraction: ExtractionResult,
+        raw_text: str,
+    ) -> ExtractionResult:
+        """Optionally wait for the LLM result (bounded by grace_ms), then merge."""
+        manager = self._extraction_manager
+        if manager is None or not manager.enabled:
+            return regex_extraction
+        if not self._should_wait_for_extraction(regex_extraction, raw_text):
+            return regex_extraction
+
+        wait_started = time.perf_counter()
+        outcome = await manager.wait(turn_id)
+        wait_ms = round((time.perf_counter() - wait_started) * 1000.0, 1)
+
+        if outcome is None or outcome.result is None:
+            if self._call_logger:
+                self._call_logger.record_turn_streaming_metrics(
+                    turn_id,
+                    llm_extraction_used=False,
+                    llm_extraction_wait_ms=wait_ms,
+                )
+            return regex_extraction
+
+        outcome.used_for_response = True
+        merged = merge_extraction_results(regex_extraction, outcome.result)
+        self._record_extraction_metrics(outcome, wait_ms=wait_ms, used=True)
+        log.info(
+            "extraction.used_for_response",
+            turn_id=turn_id,
+            wait_ms=wait_ms,
+            source=merged.source,
+        )
+        return merged
+
+    def _record_regex_fact_sources(
+        self,
+        turn_id: int,
+        extraction: ExtractionResult,
+    ) -> None:
+        """Regex values are precise; mark them as the newest source for the turn."""
+        for field in FACT_FIELDS:
+            if getattr(extraction, field, None) is not None:
+                self._fact_sources[field] = turn_id
+
+    def _merge_llm_extraction(self, outcome: ExtractionOutcome) -> None:
+        """
+        Called when a background extraction finishes. Applies only fields that
+        are newer than the fact's current source, so an old task can never
+        overwrite a newer answer.
+        """
+        if outcome.error:
+            log.warning(
+                "extraction.merge_skipped",
+                turn_id=outcome.turn_id,
+                error=outcome.error,
+            )
+            return
+
+        changed: list[str] = []
+        for field in FACT_FIELDS:
+            value = getattr(outcome.result, field, None)
+            if value is None:
+                continue
+            if outcome.turn_id < self._fact_sources.get(field, -1):
+                # An OLDER turn can never overwrite a newer answer. A same-turn
+                # LLM result is allowed to refine the instant provisional regex
+                # value (the LLM is the semantic authority; regex only primed
+                # the early preemptive reply).
+                continue
+
+            current = getattr(self._session.facts, field, None)
+            if current == value:
+                self._fact_sources[field] = outcome.turn_id
+                continue
+
+            self._session.update_fact(
+                field,
+                value,
+                raw_text=outcome.utterance,
+                turn_id=outcome.turn_id,
+            )
+            self._fact_sources[field] = outcome.turn_id
+            changed.append(field)
+
+        if outcome.result.goodbye:
+            self._session.pending_goodbye = True
+
+        if changed:
+            for field in changed:
+                self._session.reset_field_attempts(field)
+            log.info(
+                "extraction.facts_merged",
+                turn_id=outcome.turn_id,
+                fields=changed,
+            )
+            # Make the new facts available to the NEXT preemptive generation.
+            try:
+                asyncio.create_task(self.sync_rolling_chat_ctx())
+            except RuntimeError:
+                pass
+
+        self._record_extraction_metrics(
+            outcome,
+            used=outcome.used_for_response,
+        )
+
+    def _record_extraction_metrics(
+        self,
+        outcome: ExtractionOutcome,
+        wait_ms: Optional[float] = None,
+        used: bool = False,
+    ) -> None:
+        if self._call_logger is None:
+            return
+        filled = [
+            field
+            for field in FACT_FIELDS
+            if getattr(outcome.result, field, None) is not None
+        ]
+        self._call_logger.record_turn_streaming_metrics(
+            outcome.turn_id,
+            llm_extraction_used=used,
+            llm_extraction_ms=outcome.diagnostics.latency_ms,
+            llm_extraction_wait_ms=wait_ms,
+            llm_extraction_fields=",".join(filled) or None,
+            llm_extraction_rejected=",".join(outcome.diagnostics.rejected_fields) or None,
+        )
+
+    def llm_node(
+        self,
+        chat_ctx: lk_llm.ChatContext,
+        tools: list,
+        model_settings: Any,
+    ):
+        """
+        Inject the freshest facts into every LLM call, including the PREEMPTIVE
+        call that starts from a partial transcript.
+
+        This is in-process and synchronous: it adds zero network latency. It also
+        means we never have to throw away a preemptive reply just because a new
+        fact arrived — the reply already saw the fact (or the stable partial that
+        produced it) and asks the correct next question.
+        """
+        try:
+            self._inject_fresh_context(chat_ctx)
+        except Exception as exc:
+            log.warning("pipeline.context_injection_failed", error=str(exc))
+        return Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+
+    def _inject_fresh_context(self, chat_ctx: lk_llm.ChatContext) -> None:
+        """Replace the dynamic-context message with the current facts + partial speculation."""
+        facts = asdict(self._session.facts)
+        speculation = self._session.speculative_for_turn(
+            self._session.current_turn_id + 1
+        )
+        if speculation:
+            facts.update(
+                {key: value for key, value in speculation.items() if value is not None}
+            )
+
+        merged_facts = replace(
+            self._session.facts,
+            **{
+                key: value
+                for key, value in facts.items()
+                if key in AgentFacts.__dataclass_fields__
+            },
+        )
+        next_missing = self._policy._next_missing_field(merged_facts, self._session)
+        dynamic_context = self._context_builder.build_dynamic_context(
+            self._session,
+            facts_override=facts,
+            next_missing_override=next_missing,
+        )
+
+        # Keep the stable system prompt + conversation history byte-for-byte
+        # stable for Groq prefix caching. Only the trailing dynamic message moves.
+        chat_ctx.items[:] = [
+            item
+            for item in chat_ctx.items
+            if not (
+                getattr(item, "role", None) == "system"
+                and _DYNAMIC_CONTEXT_MARKER
+                in (getattr(item, "text_content", None) or "")
+            )
+        ]
+        if not any(
+            getattr(item, "role", None) == "system" for item in chat_ctx.items
+        ):
+            chat_ctx.items.insert(
+                0,
+                lk_llm.ChatMessage(
+                    role="system",
+                    content=[self._context_builder.build_system_prompt()],
+                ),
+            )
+        if dynamic_context:
+            chat_ctx.items.append(
+                lk_llm.ChatMessage(role="system", content=[dynamic_context])
+            )
+
+        log.debug(
+            "pipeline.context_injected",
+            turn_id=self._session.current_turn_id,
+            speculative=bool(speculation),
+            next_missing=next_missing,
+            known_facts={
+                key: value for key, value in facts.items() if value is not None
+            },
+        )
+
+    def tts_node(
+        self,
+        text: AsyncIterable[str],
+        model_settings: Any,
+    ):
+        """
+        Chunk-based output normalization before Cartesia TTS:
+        buffers streamed tokens into safe speech chunks and normalizes
+        currency, numbers, BHK, area units, and times for Telugu speech.
+        """
+        return Agent.default.tts_node(self, stream_normalize_for_tts(text), model_settings)
 
     async def sync_rolling_chat_ctx(self, max_exchanges: int = 2) -> None:
         """
@@ -156,7 +549,9 @@ class TeluguRealEstateAgent(Agent):
 
         # Ensure next_missing_field is populated before Turn 1 (starts as None on greeting)
         if self._session.next_missing_field is None and self._session.stage not in ("handoff", "ended"):
-            self._session.next_missing_field = self._policy._next_missing_field(self._session.facts)
+            self._session.next_missing_field = self._policy._next_missing_field(
+                self._session.facts, self._session
+            )
 
         dynamic_context = self._context_builder.build_dynamic_context(self._session)
         if dynamic_context:
@@ -198,8 +593,9 @@ class TeluguRealEstateAgent(Agent):
         2. Advances Turn ID exactly once
         3. Preserves raw transcript without modification and normalizes numbers (Lakhs, Crores, BHK)
         4. Updates new_message with normalized text so LLM understands properly
-        5. Extracts facts (Budget, Location, BHK)
-        6. Injects current facts into system prompt for LLM context without swallowing errors
+        5. Extracts facts (Budget, Location, BHK) + merges partial speculation
+        6. Leaves the chat context untouched; llm_node() injects fresh facts at
+           request time so the preemptive reply is never invalidated
         7. Enforces turn-version protection against stale responses
         8. Selects response mode:
            - PYTHON_DIRECT: speaks direct answer & stops normal LLM via StopResponse()
@@ -235,13 +631,44 @@ class TeluguRealEstateAgent(Agent):
         # 1. Clean and normalize (Telugu words, numbers, lakhs, crores)
         # Preserve original raw transcript exactly as received
         raw_transcript, normalized_transcript = self._normalizer.process(raw_text)
+
+        # LiveKit attaches authoritative user-turn metrics to new_message BEFORE
+        # calling this hook: real speech start/end plus endpointing + STT delays.
+        # Use them instead of inventing "now - 1000ms" timestamps.
+        user_metrics = getattr(new_message, "metrics", None) or {}
+        speech_start_ms = _as_ms(user_metrics.get("started_speaking_at"))
+        speech_end_ms = _as_ms(user_metrics.get("stopped_speaking_at"))
+        eou_ms = _as_ms(user_metrics.get("end_of_turn_delay"))
+        stt_ms = _as_ms(user_metrics.get("transcription_delay"))
+
         now_ms = time.time() * 1000
         self._session.commit_turn(
             raw_transcript=raw_transcript,
             normalized_transcript=normalized_transcript,
-            timestamp_start_ms=now_ms - 1000,
-            timestamp_end_ms=now_ms,
+            timestamp_start_ms=speech_start_ms if speech_start_ms is not None else now_ms,
+            timestamp_end_ms=speech_end_ms if speech_end_ms is not None else now_ms,
         )
+
+        # Record T0 from the SDK's real "last caller speech" timestamp. This is
+        # exact and avoids the off-by-one turn problem of user_state_changed.
+        # Text-only simulations have no SDK metrics, so fall back to commit time.
+        self._latency.record(
+            Stage.TURN_END,
+            speech_end_ms if speech_end_ms is not None else now_ms,
+            turn_id=current_turn_id,
+        )
+        for key, value in (
+            ("eou_delay_ms", eou_ms),
+            ("stt_delay_ms", stt_ms),
+        ):
+            self._latency.set_pipeline_metric(key, value, turn_id=current_turn_id)
+        if self._call_logger:
+            self._call_logger.record_turn_streaming_metrics(
+                current_turn_id,
+                overwrite=False,
+                eou_delay_ms=eou_ms,
+                stt_delay_ms=stt_ms,
+            )
 
         # Preserve original new_message.content when preemptive generation is enabled,
         # because mutating new_message.content alters raw_text_content and invalidates
@@ -249,8 +676,48 @@ class TeluguRealEstateAgent(Agent):
         if not os.environ.get("PREEMPTIVE_GENERATION", "true").lower() in ("true", "1", "yes"):
             new_message.content = [normalized_transcript]
 
-        # 2. Extract facts (Location, Budget, BHK)
-        extraction = self._normalizer.extract(normalized_transcript)
+        # 2. Extract facts. Regex is deterministic and instant; the LLM only
+        # fills its gaps. We wait for the LLM only when the expected field is
+        # missing (bounded by LLM_EXTRACTION_GRACE_MS), which is what stops the
+        # "sorry, what was your budget?" loop.
+        expected_field = self._expected_field()
+        extraction = self._normalizer.extract(normalized_transcript, expected_field)
+        self._record_regex_fact_sources(current_turn_id, extraction)
+
+        # Partial-transcript facts are a FALLBACK for fields the FINAL transcript
+        # missed. The final regex still wins; this only recovers a fact that was
+        # audible in the partial but lost in the final/STT cleanup.
+        speculation = self._session.speculative_for_turn(current_turn_id)
+        if speculation:
+            speculative_result = ExtractionResult(
+                **{
+                    key: value
+                    for key, value in speculation.items()
+                    if key in ExtractionResult.__dataclass_fields__
+                }
+            )
+            extraction = merge_extraction_results(extraction, speculative_result)
+            log.info(
+                "pipeline.speculative_merged",
+                turn_id=current_turn_id,
+                fields=list(speculation),
+            )
+
+        # Start the background call only when it can add value. A question,
+        # opt-out, or goodbye needs no fact extraction.
+        if not (
+            extraction.opted_out
+            or extraction.goodbye
+            or is_customer_question(raw_text)
+        ):
+            self._start_background_extraction(current_turn_id, raw_text)
+
+        # Grace is 0 by default now: the preemptive reply already saw the
+        # speculative facts via llm_node(). This call only records metrics and
+        # merges an already-finished background result (rare).
+        extraction = await self._maybe_enrich_extraction(
+            current_turn_id, extraction, raw_text
+        )
 
         # 3. Policy selector: Decide whether AI is needed or fixed answer
         decision = self._policy.select(self._session, extraction)
@@ -263,9 +730,14 @@ class TeluguRealEstateAgent(Agent):
             turn_id=current_turn_id,
         )
 
-        next_missing = self._policy._next_missing_field(self._session.facts)
+        next_missing = self._policy._next_missing_field(self._session.facts, self._session)
         if decision.next_stage:
             self._session.update_stage(decision.next_stage, next_missing)
+
+        # The final facts are now committed; the speculative overlay has served
+        # its purpose for the preemptive reply. Clear it so it cannot leak into
+        # the next turn.
+        self._session.clear_speculative_facts()
 
         # Phase 1 Turn-version check: Discard response if turn advanced/invalidated while processing
         if not self._session.is_turn_current(current_turn_id) or self._active_response_turn_id != current_turn_id:
@@ -281,15 +753,16 @@ class TeluguRealEstateAgent(Agent):
                 pass
             raise StopResponse()
 
-        # 4. Handle customer opt-out ("not interested" / "stop calling")
+        # 4. Handle customer opt-out ("not interested") or explicit goodbye ("bye" / "బై")
         if self._session.facts.opted_out or decision.next_stage == "ended":
-            opt_out_reply = decision.direct_text or "ధన్యవాదాలు. నమస్కారం."
-            log.info("agent.session_ended_opt_out", session_id=self._session_id)
+            end_reply = decision.direct_text or "ధన్యవాదాలు. నమస్కారం."
+            end_status = "OPTED_OUT" if self._session.facts.opted_out else "COMPLETED"
+            log.info("agent.session_ended_by_caller", session_id=self._session_id, status=end_status)
             if self._call_logger:
-                self._call_logger.set_status("OPTED_OUT")
-                self._call_logger.record_turn_response(current_turn_id, opt_out_reply, "PYTHON_DIRECT")
+                self._call_logger.set_status(end_status)
+                self._call_logger.record_turn_response(current_turn_id, end_reply, "PYTHON_DIRECT")
             self._latency.log_turn_report(turn_id=current_turn_id)
-            farewell_handle = self._agent_session.say(opt_out_reply)
+            farewell_handle = self._agent_session.say(end_reply)
             asyncio.create_task(self._handle_opt_out_farewell(farewell_handle))
             raise StopResponse()
 
@@ -300,50 +773,47 @@ class TeluguRealEstateAgent(Agent):
         if is_testing and os.environ.get("FORCE_LLM_TEST", "").lower() not in ("true", "1", "yes"):
             always_use_llm = False
 
-        if not always_use_llm and decision.mode == ResponseMode.PYTHON_DIRECT and decision.direct_text:
-            log.info("pipeline.direct_response", text_preview=decision.direct_text[:60], turn_id=current_turn_id)
+        if (
+            not always_use_llm
+            and decision.mode == ResponseMode.PYTHON_DIRECT
+            and decision.direct_text
+        ):
+            log.info(
+                "pipeline.direct_response",
+                text_preview=decision.direct_text[:60],
+                turn_id=current_turn_id,
+            )
             if self._call_logger:
-                self._call_logger.record_turn_response(current_turn_id, decision.direct_text, "PYTHON_DIRECT")
+                self._call_logger.record_turn_response(
+                    current_turn_id, decision.direct_text, "PYTHON_DIRECT"
+                )
+            # Remember the exact question we asked; the consent safety check
+            # uses this to make sure "yes" answers the right question.
+            self._session.last_question = decision.direct_text
             self._latency.log_turn_report(turn_id=current_turn_id)
             self._agent_session.say(decision.direct_text)
             raise StopResponse()
 
         # 6. LLM Conversational Mode:
-        # Keep the initial system prompt byte-for-byte stable for Groq prefix caching.
-        # If `sync_rolling_chat_ctx()` already populated dynamic_context between turns,
-        # avoid mutating `turn_ctx` here so LiveKit's preemptive generation is preserved!
+        # Do NOT mutate turn_ctx with dynamic facts here. llm_node() injects the
+        # freshest facts at request time (including partial speculation), so the
+        # preemptive reply is never invalidated and no latency is added.
         if self._call_logger:
             self._call_logger.record_turn_response(current_turn_id, "[LLM Generation]", "LLM_GENERATE")
 
         stable_system_prompt = self._context_builder.build_system_prompt()
-        has_dynamic_context = any(
-            getattr(item, "role", None) == "system"
-            and _DYNAMIC_CONTEXT_MARKER in (getattr(item, "text_content", None) or "")
-            for item in turn_ctx.items
-        )
-
-        dynamic_context = ""
-        if not has_dynamic_context:
-            system_item_found = any(getattr(item, "role", None) == "system" for item in turn_ctx.items)
-            if not system_item_found:
-                turn_ctx.items.insert(0, lk_llm.ChatMessage(role="system", content=[stable_system_prompt]))
-
-            dynamic_context = self._context_builder.build_dynamic_context(self._session)
-            if dynamic_context:
-                turn_ctx.items.append(lk_llm.ChatMessage(role="system", content=[dynamic_context]))
-
-        if self._call_logger:
-            self._call_logger.record_turn_streaming_metrics(
-                current_turn_id,
-                preemptive_ctx_preserved=has_dynamic_context,
+        if not any(getattr(item, "role", None) == "system" for item in turn_ctx.items):
+            turn_ctx.items.insert(
+                0,
+                lk_llm.ChatMessage(role="system", content=[stable_system_prompt]),
             )
 
         log.info(
             "pipeline.llm_response_delegated",
             turn_id=current_turn_id,
             stable_prompt_chars=len(stable_system_prompt),
-            dynamic_context_chars=len(dynamic_context),
-            preemptive_ctx_preserved=has_dynamic_context,
+            preemptive_ctx_preserved=True,
+            context_injected_at_llm_node=True,
         )
 
 
@@ -381,6 +851,23 @@ async def entrypoint(ctx: JobContext) -> None:
     """
     validate_environment()
     session_id = str(uuid.uuid4())[:8]
+
+    # Persist runtime logs (including SDK errors/warnings) with rotation (5 MB x 3)
+    if "pytest" not in sys.modules:
+        os.makedirs("call_logs", exist_ok=True)
+        root_logger = logging.getLogger()
+        if not any(isinstance(h, logging.handlers.RotatingFileHandler) and h.baseFilename.endswith("runtime.log") for h in root_logger.handlers):
+            fh = logging.handlers.RotatingFileHandler(
+                os.path.join("call_logs", "runtime.log"),
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            fh.setLevel(logging.INFO)
+            root_logger.addHandler(fh)
+
+    # Install after the file handler exists so the mode line is recorded.
+    _install_hybrid_equivalence()
     log.info("agent.session_start", session_id=session_id)
 
     # 1. Connect to the LiveKit Room
@@ -456,9 +943,11 @@ async def entrypoint(ctx: JobContext) -> None:
     # VAD: Silero Voice Activity Detector
     vad_provider = silero.VAD.load()
 
-    # 4. Create LiveKit 1.x AgentSession with low-latency endpointing & preemptive generation
-    min_endpointing = float(os.environ.get("MIN_ENDPOINTING_DELAY", "0.2"))
-    max_endpointing = float(os.environ.get("MAX_ENDPOINTING_DELAY", "0.4"))
+    # 4. Create LiveKit 1.x AgentSession with balanced endpointing, barge-in, & preemptive generation
+    min_endpointing = float(os.environ.get("MIN_ENDPOINTING_DELAY", "0.35"))
+    max_endpointing = float(os.environ.get("MAX_ENDPOINTING_DELAY", "0.6"))
+    min_interruption_duration = float(os.environ.get("MIN_INTERRUPTION_DURATION", "0.7"))
+    min_interruption_words = int(os.environ.get("MIN_INTERRUPTION_WORDS", "2"))
     preemptive_enabled = os.environ.get("PREEMPTIVE_GENERATION", "true").lower() in ("true", "1", "yes")
     preemptive_tts_enabled = os.environ.get("PREEMPTIVE_TTS", "false").lower() in ("true", "1", "yes")
     preemptive_opts = PreemptiveGenerationOptions(
@@ -473,8 +962,8 @@ async def entrypoint(ctx: JobContext) -> None:
         tts=tts_provider,
         vad=vad_provider,
         allow_interruptions=True,
-        min_interruption_duration=0.5,
-        min_interruption_words=1,
+        min_interruption_duration=min_interruption_duration,
+        min_interruption_words=min_interruption_words,
         min_endpointing_delay=min_endpointing,
         max_endpointing_delay=max_endpointing,
         preemptive_generation=preemptive_opts,
@@ -492,42 +981,84 @@ async def entrypoint(ctx: JobContext) -> None:
         call_logger=call_logger,
     )
 
+    # 5b. Async LLM fact extraction. Disabled automatically if the key is
+    # missing or initialization fails — the regex path still works, so a flaky
+    # provider can never take the phone call down.
+    if _env_bool("LLM_EXTRACTION_ENABLED", True):
+        try:
+            extractor = LLMExtractor(
+                api_key=os.environ.get("GROQ_API_KEY"),
+                model=os.environ.get("LLM_EXTRACTION_MODEL"),
+                timeout_s=float(
+                    os.environ.get("LLM_EXTRACTION_REQUEST_TIMEOUT_S", "8")
+                ),
+                max_completion_tokens=_env_int("LLM_EXTRACTION_MAX_TOKENS", 400),
+                reasoning_effort=os.environ.get(
+                    "LLM_EXTRACTION_REASONING_EFFORT", "low"
+                ),
+            )
+            agent._extraction_manager = LLMExtractionManager(
+                extractor,
+                enabled=True,
+                grace_ms=_env_int("LLM_EXTRACTION_GRACE_MS", 0),
+                timeout_ms=_env_int("LLM_EXTRACTION_TIMEOUT_MS", 2500),
+                max_inflight=_env_int("LLM_EXTRACTION_MAX_INFLIGHT", 2),
+                on_done=agent._merge_llm_extraction,
+            )
+            log.info(
+                "llm_extraction.enabled",
+                model=extractor.model,
+                grace_ms=agent._extraction_manager.grace_ms,
+                timeout_ms=agent._extraction_manager.timeout_ms,
+            )
+        except Exception as exc:
+            log.warning("llm_extraction.disabled", error=str(exc))
+    else:
+        log.info("llm_extraction.disabled_by_env")
+
     # 4b. Wire Phase 1 documented LiveKit session events (Transcript, Latency, & State)
     @session_voice.on("user_input_transcribed")
     def on_user_input_transcribed(ev):
         """
         Explicit Phase 1 Transcript Event Handling:
-        - Associates transcripts with the pending turn lifecycle (session.current_turn_id + 1).
         - Logs partial transcripts (provisional, never commits facts or replies).
-        - Logs final transcript segments and records STT_FINAL latency on the pending turn.
+        - Logs final transcript segments.
+
+        NOTE: STT_FINAL is no longer recorded here. The transcript event's
+        `created_at` is not guaranteed to be the moment the final text existed,
+        and creating a "pending" turn here left phantom turns in the summary.
+        The authoritative transcription delay comes from the user ChatMessage
+        metrics (`transcription_delay`) and is recorded in on_user_turn_completed().
         """
         pending_turn_id = session.current_turn_id + 1
-        if latency.get_turn(pending_turn_id) is None:
-            latency.new_turn(pending_turn_id)
 
         if not ev.is_final:
+            # Feed the partial transcript into the speculative-facts overlay.
+            # The in-flight preemptive reply reads this via llm_node(), so it
+            # can ask the correct next question without waiting for the final.
+            agent._update_speculative_facts(ev.transcript, pending_turn_id)
             log.info("transcript.partial", text=ev.transcript, language=str(ev.language), turn_id=pending_turn_id)
         else:
             log.info("transcript.final_segment", text=ev.transcript, language=str(ev.language), turn_id=pending_turn_id)
-            ts_ms = (ev.created_at * 1000) if hasattr(ev, "created_at") and ev.created_at else time.time() * 1000
-            latency.record(Stage.STT_FINAL, ts_ms)
 
     @session_voice.on("user_state_changed")
     def on_user_state_changed(ev):
-        """Detect when caller stops speaking (T0) or barges in (interruption)."""
-        log.info("agent.user_state_changed", old_state=ev.old_state, new_state=ev.new_state)
-        ts_ms = (ev.created_at * 1000) if hasattr(ev, "created_at") and ev.created_at else time.time() * 1000
-        pending_turn_id = session.current_turn_id + 1
+        """
+        Detect caller barge-in (interruption).
 
-        if ev.old_state == "speaking" and ev.new_state != "speaking":
-            if latency.get_turn(pending_turn_id) is None:
-                latency.new_turn(pending_turn_id)
-            latency.record(Stage.TURN_END, ts_ms)
-        elif ev.new_state == "speaking" and session_voice.agent_state in ("speaking", "thinking"):
+        NOTE: T0 is NOT recorded here anymore. This event's `created_at` is backdated
+        to the last speech frame and is emitted with variable delay, and it uses
+        `current_turn_id + 1`, which becomes the wrong turn once the hook has run.
+        T0 now comes from the SDK's `stopped_speaking_at` on the user ChatMessage.
+        """
+        log.info("agent.user_state_changed", old_state=ev.old_state, new_state=ev.new_state)
+        if ev.new_state == "speaking" and session_voice.agent_state in ("speaking", "thinking"):
+            ts_ms = (ev.created_at * 1000) if hasattr(ev, "created_at") and ev.created_at else time.time() * 1000
+            pending_turn_id = session.current_turn_id + 1
             log.info("interruption.detected", turn_id=session.current_turn_id, agent_state=session_voice.agent_state)
             if latency.get_turn(pending_turn_id) is None:
                 latency.new_turn(pending_turn_id)
-            latency.record(Stage.INTERRUPTION_DETECTED, ts_ms)
+            latency.record(Stage.INTERRUPTION_DETECTED, ts_ms, turn_id=pending_turn_id)
 
     @session_voice.on("agent_state_changed")
     def on_agent_state_changed(ev):
@@ -537,16 +1068,28 @@ async def entrypoint(ctx: JobContext) -> None:
         """
         log.info("agent.agent_state_changed", old_state=ev.old_state, new_state=ev.new_state)
         ts_ms = (ev.created_at * 1000) if hasattr(ev, "created_at") and ev.created_at else time.time() * 1000
+        response_tid = agent._active_response_turn_id if agent._active_response_turn_id > 0 else 0
         if ev.new_state == "speaking":
-            latency.record(Stage.PLAYBACK_FIRST_AUDIO, ts_ms)
+            # Fallback only. The assistant ChatMessage carries the SDK's exact
+            # `started_speaking_at`, which on_conversation_item_added applies.
+            turn = latency.get_turn(response_tid) if response_tid > 0 else None
+            if (
+                turn is not None
+                and turn.get(Stage.TURN_END) is not None
+                and turn.get(Stage.PLAYBACK_FIRST_AUDIO) is None
+            ):
+                latency.record(Stage.PLAYBACK_FIRST_AUDIO, ts_ms, turn_id=response_tid)
         elif ev.old_state == "speaking" and ev.new_state != "speaking":
             # Agent finished speaking its turn response
-            latency.record(Stage.PLAYBACK_COMPLETE, ts_ms)
-            if agent._active_response_turn_id > 0:
-                latency.log_turn_report(turn_id=agent._active_response_turn_id)
+            latency.record(Stage.PLAYBACK_COMPLETE, ts_ms, turn_id=response_tid)
+            if response_tid > 0:
+                latency.log_turn_report(turn_id=response_tid)
 
     # Track pending speech_ids created before on_user_turn_completed (preemptive hits)
     preemptive_speech_ids: set[str] = set()
+    # Exact speech_id -> user turn mapping for preemptive replies. Without this,
+    # metrics arriving after the turn commits were labelled one turn too high.
+    speech_turn_ids: dict[str, int] = {}
 
     @session_voice.on("speech_created")
     def on_speech_created(ev):
@@ -555,22 +1098,40 @@ async def entrypoint(ctx: JobContext) -> None:
         speech_id = getattr(handle, "id", None)
         source = getattr(ev, "source", None)
         pending_turn_id = session.current_turn_id + 1
-        # A generate_reply created BEFORE on_user_turn_completed advances _active_response_turn_id
-        # to pending_turn_id means preemptive generation kicked off early!
-        # (Note: LiveKit 1.8.10 sets user_initiated=True on all _generate_reply calls.)
-        is_preemptive_early = (
-            source == "generate_reply"
-            and agent._active_response_turn_id < pending_turn_id
-        )
-        if is_preemptive_early and speech_id:
-            preemptive_speech_ids.add(speech_id)
+
+        # Do not guess from `_active_response_turn_id < pending_turn_id`: after the
+        # hook runs, the active turn is N while pending is N+1, so every normal
+        # reply looked "preemptive" and all metrics were shifted one turn forward.
+        # The activity sets `_preemptive_generation` immediately AFTER this event,
+        # so classify on the next loop tick, when the handle is registered.
+        def _classify_preemptive() -> None:
+            try:
+                activity = getattr(session_voice, "_activity", None)
+                preemptive = getattr(activity, "_preemptive_generation", None)
+                preemptive_handle = getattr(preemptive, "speech_handle", None)
+                if preemptive_handle is not None and getattr(preemptive_handle, "id", None) == speech_id:
+                    preemptive_speech_ids.add(speech_id)
+                    speech_turn_ids[speech_id] = pending_turn_id
+                    call_logger.record_turn_streaming_metrics(
+                        pending_turn_id, preemptive_hit=True
+                    )
+                    log.info(
+                        "streaming.preemptive_confirmed",
+                        speech_id=speech_id,
+                        turn_id=pending_turn_id,
+                    )
+            except Exception as exc:
+                log.debug("streaming.preemptive_check_failed", error=str(exc))
+
+        if speech_id:
+            asyncio.get_running_loop().call_soon(_classify_preemptive)
+
         log.info(
             "streaming.speech_created",
             source=source,
             speech_id=speech_id,
             user_initiated=getattr(ev, "user_initiated", None),
             pending_turn_id=pending_turn_id,
-            preemptive_early=is_preemptive_early,
         )
 
     @session_voice.on("metrics_collected")
@@ -581,8 +1142,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
         active_tid = agent._active_response_turn_id if agent._active_response_turn_id > 0 else session.current_turn_id + 1
         m_speech_id = getattr(m, "speech_id", None)
-        if m_speech_id and m_speech_id in preemptive_speech_ids and agent._active_response_turn_id <= session.current_turn_id:
-            active_tid = session.current_turn_id + 1
+        # Preemptive reply: use the exact turn captured when the speech was created.
+        if m_speech_id and m_speech_id in speech_turn_ids:
+            active_tid = speech_turn_ids[m_speech_id]
 
         if isinstance(m, EOUMetrics):
             eou_ms = round(m.end_of_utterance_delay * 1000, 1)
@@ -599,16 +1161,25 @@ async def entrypoint(ctx: JobContext) -> None:
                 speech_id=speech_id,
                 preemptive_hit=preemptive_hit,
             )
+            # Do NOT overwrite the authoritative values recorded in
+            # on_user_turn_completed() from the user ChatMessage metrics.
             call_logger.record_turn_streaming_metrics(
                 active_tid,
+                overwrite=False,
                 eou_delay_ms=eou_ms,
                 stt_delay_ms=stt_ms,
                 hook_delay_ms=hook_ms,
                 preemptive_hit=preemptive_hit,
             )
         elif isinstance(m, LLMMetrics):
-            first_token_ts_ms = (m.timestamp + m.ttft) * 1000 if m.ttft > 0 else m.timestamp * 1000
-            latency.record(Stage.LLM_FIRST_TOKEN, first_token_ts_ms)
+            # LiveKit's `timestamp` is when the LLM request FINISHED. The real
+            # first-token time is: start (timestamp - duration) + ttft.
+            first_token_ts_ms = (
+                metric_first_token_ms(m.timestamp, m.duration, m.ttft)
+                if m.ttft > 0
+                else round((m.timestamp - m.duration) * 1000.0, 1)
+            )
+            latency.record(Stage.LLM_FIRST_TOKEN, first_token_ts_ms, turn_id=active_tid)
             ttft_ms = round(m.ttft * 1000, 1) if m.ttft >= 0 else None
             dur_ms = round(m.duration * 1000, 1) if m.duration else None
             cached_toks = getattr(m, "prompt_cached_tokens", 0) or 0
@@ -640,8 +1211,13 @@ async def entrypoint(ctx: JobContext) -> None:
                     llm_completion_tokens=m.completion_tokens,
                 )
         elif isinstance(m, TTSMetrics):
-            first_audio_ts_ms = (m.timestamp + m.ttfb) * 1000 if m.ttfb > 0 else m.timestamp * 1000
-            latency.record(Stage.TTS_FIRST_AUDIO, first_audio_ts_ms)
+            # Same fix as the LLM: timestamp is the END of synthesis.
+            first_audio_ts_ms = (
+                metric_first_audio_ms(m.timestamp, m.duration, m.ttfb)
+                if m.ttfb > 0
+                else round((m.timestamp - m.duration) * 1000.0, 1)
+            )
+            latency.record(Stage.TTS_FIRST_AUDIO, first_audio_ts_ms, turn_id=active_tid)
             ttfb_ms = round(m.ttfb * 1000, 1) if m.ttfb >= 0 else None
             dur_ms = round(m.duration * 1000, 1) if m.duration else None
             cancelled = bool(getattr(m, "cancelled", False))
@@ -664,13 +1240,66 @@ async def entrypoint(ctx: JobContext) -> None:
 
     @session_voice.on("conversation_item_added")
     def on_conversation_item_added(ev):
-        """Captures LLM-generated speech in real time for call logging and syncs rolling context."""
+        """
+        Captures the SDK's authoritative per-turn timing + reply text.
+
+        LiveKit attaches a `metrics` dict to each ChatMessage:
+          - user message:      stopped_speaking_at, transcription_delay, end_of_turn_delay,
+                               on_user_turn_completed_delay
+          - assistant message: started_speaking_at, e2e_latency, llm_node_ttft,
+                               tts_node_ttfb, playback_latency
+        These are already scoped to the correct speech/turn, so they are immune to
+        the preemptive-generation off-by-one problem that broke the event timestamps.
+        """
         item = getattr(ev, "item", None)
-        if item and getattr(item, "role", None) == "assistant":
+        if not item:
+            return
+
+        role = getattr(item, "role", None)
+        tid = agent._active_response_turn_id
+        if tid <= 0:
+            return
+
+        metrics = getattr(item, "metrics", None) or {}
+
+        if role == "user":
+            # The hook already recorded T0/EOU/STT from new_message.metrics;
+            # only the post-hook callback delay is new here.
+            hook_ms = _as_ms(metrics.get("on_user_turn_completed_delay"))
+            latency.set_pipeline_metric("hook_delay_ms", hook_ms, turn_id=tid)
+            call_logger.record_turn_streaming_metrics(
+                tid, overwrite=False, hook_delay_ms=hook_ms
+            )
+
+        elif role == "assistant":
             text = getattr(item, "text_content", "")
-            if text and agent._active_response_turn_id > 0:
-                log.info("agent.llm_reply_generated", turn_id=agent._active_response_turn_id, reply_preview=text[:60])
-                call_logger.record_turn_response(agent._active_response_turn_id, text, "LLM_GENERATE")
+            if text:
+                log.info("agent.llm_reply_generated", turn_id=tid, reply_preview=text[:60])
+                call_logger.record_turn_response(tid, text, "LLM_GENERATE")
+                # The extraction prompt uses this to resolve short answers
+                # ("అవును", "yes", "అది") against the question that was asked.
+                session.last_question = text
+
+            # SDK-computed e2e: first audio frame - last caller speech frame.
+            e2e_ms = _as_ms(metrics.get("e2e_latency"))
+            if e2e_ms is not None:
+                latency.set_e2e_ms(tid, e2e_ms)
+
+            started_ms = _as_ms(metrics.get("started_speaking_at"))
+            if started_ms is not None:
+                latency.record(Stage.PLAYBACK_FIRST_AUDIO, started_ms, turn_id=tid)
+
+            pipeline_values = {
+                "llm_ttft_ms": _as_ms(metrics.get("llm_node_ttft")),
+                "tts_ttfb_ms": _as_ms(metrics.get("tts_node_ttfb")),
+                "playback_latency_ms": _as_ms(metrics.get("playback_latency")),
+            }
+            for key, value in pipeline_values.items():
+                latency.set_pipeline_metric(key, value, turn_id=tid)
+            # Overwrite the live metrics handler's (possibly preemptive-shifted)
+            # values with this turn's own authoritative ones.
+            call_logger.record_turn_streaming_metrics(tid, **pipeline_values)
+
             asyncio.create_task(agent.sync_rolling_chat_ctx())
 
     # 4c. Setup disconnect and close event handlers BEFORE greeting to guard against early disconnect
@@ -693,6 +1322,17 @@ async def entrypoint(ctx: JobContext) -> None:
         except Exception as e:
             log.warning("call_logger.save_error", error=str(e))
 
+    @session_voice.on("error")
+    def on_session_error(ev):
+        err = getattr(ev, "error", ev)
+        source = getattr(ev, "source", None)
+        log.error(
+            "agent.session_error",
+            source=type(source).__name__ if source else None,
+            error=repr(err),
+            recoverable=getattr(err, "recoverable", None),
+        )
+
     @session_voice.on("close")
     def on_session_close(ev=None):
         log.info("agent.session_close_event", ev=str(ev))
@@ -709,9 +1349,17 @@ async def entrypoint(ctx: JobContext) -> None:
     await session_voice.start(agent, room=ctx.room)
     log.info("agent.pipeline_started", session_id=session_id)
 
-    # 7. Greet the user in Telugu and await playout completion (with disconnect guard)
-    log.info("agent.greeting_start")
-    greeting_handle = session_voice.say(GREETING_TEXT)
+    # 7. Greet the user in Telugu using pre-recorded WAV when available (0ms TTS wait)
+    greeting_wav_path = os.environ.get("GREETING_WAV_PATH", "assets/greeting.wav").strip()
+    if greeting_wav_path and os.path.isfile(greeting_wav_path):
+        log.info("agent.greeting_start", mode="wav", path=greeting_wav_path)
+        greeting_handle = session_voice.say(
+            GREETING_TEXT,
+            audio=audio_frames_from_file(greeting_wav_path, sample_rate=48000, num_channels=1),
+        )
+    else:
+        log.info("agent.greeting_start", mode="tts")
+        greeting_handle = session_voice.say(GREETING_TEXT)
     # SpeechHandle.wait_for_playout() provides a clean coroutine for asyncio.create_task
     if hasattr(greeting_handle, "wait_for_playout"):
         playout_coro = greeting_handle.wait_for_playout()
@@ -732,6 +1380,8 @@ async def entrypoint(ctx: JobContext) -> None:
         # 8. Keep session active until caller disconnects or session closes
         await stop_event.wait()
     finally:
+        if agent._extraction_manager is not None:
+            await agent._extraction_manager.aclose()
         summary = latency.session_summary()
         log.info("agent.session_ended", session_id=session_id, latency_summary=summary)
         _save_call_record(status="COMPLETED")

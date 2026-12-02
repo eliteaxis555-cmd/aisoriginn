@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 import structlog
 
 from core.session import ConversationSession
@@ -39,8 +39,16 @@ Your job:
 
 Rules:
 - Always respond in Telugu. You may use English words if the caller uses them.
-- Ask only ONE question per response.
+- Sound like a warm, natural person — never read a script or repeat the same wording.
+- You may briefly answer social/personal questions (how are you, your name, language,
+  where you are from, etc.) in one short natural sentence, then gently return to the
+  qualification question. Do not refuse small talk.
+- Ask only ONE qualification question per response.
 - Never guess or invent information the caller did not provide.
+- Pay close attention to corrections and negation. If the caller says
+  "no, not X", "actually Y", "X కాదు", "వద్దు", or "లేదు", acknowledge the
+  correction and use the new value. Never confirm the old value after the
+  caller corrected it. If the correction is incomplete, ask for the correct value.
 - If the caller's answer is unclear, ask for clarification politely.
 - If the caller wants to end the call or says they're not interested, say goodbye gracefully.
 - Do not give property listings, prices, or recommendations — you are only qualifying the lead.
@@ -96,15 +104,35 @@ class ContextBuilder:
         )
         return messages
 
-    def build_dynamic_context(self, session: ConversationSession) -> str:
+    def build_dynamic_context(
+        self,
+        session: ConversationSession,
+        facts_override: Optional[dict[str, Any]] = None,
+        next_missing_override: Optional[str] = None,
+    ) -> str:
         """
         Returns changing, validated lead state separately from the stable system prompt.
         Keep this message after the stable prompt/history so Groq can reuse the prefix.
+
+        facts_override / next_missing_override let `llm_node` inject speculative
+        facts from the partial transcript at request time, without mutating the
+        session or invalidating the preemptive reply.
         """
         ctx = session.to_context_dict()
-        facts = ctx["facts"]
+        facts = dict(facts_override) if facts_override is not None else ctx["facts"]
+        next_missing = (
+            next_missing_override
+            if next_missing_override is not None
+            else ctx["next_missing_field"]
+        )
         collected = {k: v for k, v in facts.items() if v is not None}
-        missing = [k for k, v in facts.items() if v is None]
+        # Skipped fields must not appear as "unknown" or the LLM will ask them
+        # again after the loop guard has moved on.
+        missing = [
+            k
+            for k, v in facts.items()
+            if v is None and not session.is_field_skipped(k)
+        ]
 
         lines = [
             "Current validated lead context:",
@@ -117,8 +145,8 @@ class ContextBuilder:
             lines.append("Unknown facts:")
             lines.extend(f"- {field}" for field in missing)
         lines.append(f"Current qualification stage: {ctx['stage']}")
-        if ctx["next_missing_field"]:
-            lines.append(f"Next missing field to collect: {ctx['next_missing_field']}")
+        if next_missing:
+            lines.append(f"Next missing field to collect: {next_missing}")
             lines.append(
                 "Instruction: Respond warmly and conversationally in Telugu (maximum 1-2 sentences). "
                 "Acknowledge the caller's last statement, and naturally ask about the next missing field. "
@@ -140,7 +168,11 @@ class ContextBuilder:
         facts = ctx["facts"]
 
         collected = {k: v for k, v in facts.items() if v is not None}
-        missing = [k for k, v in facts.items() if v is None]
+        missing = [
+            k
+            for k, v in facts.items()
+            if v is None and not session.is_field_skipped(k)
+        ]
 
         facts_section = ""
         if collected:
