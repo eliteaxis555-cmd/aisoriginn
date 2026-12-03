@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 
 export interface CreateCampaignInput {
@@ -70,7 +71,8 @@ export async function createCampaignAction(input: CreateCampaignInput) {
   // picks it up on its next tick. Import campaigns must stay drafts until the
   // rows exist.
   const canStart = input.saveAs === "start" && input.leadSource !== "import";
-  const status = canStart ? "running" : input.saveAs === "schedule" ? "scheduled" : "draft";
+  const canSchedule = input.saveAs === "schedule" && Boolean(input.startAt);
+  const status = canStart ? "running" : canSchedule ? "scheduled" : "draft";
 
   const { data: campaign, error } = await supabase
     .from("campaigns")
@@ -148,7 +150,9 @@ export async function createCampaignAction(input: CreateCampaignInput) {
     }
   }
 
-  await supabase.from("campaign_events").insert({
+  // campaign_events only has a SELECT policy for members, so writes go through
+  // the service role (the worker does the same).
+  await createSupabaseAdminClient().from("campaign_events").insert({
     org_id: orgId,
     campaign_id: campaignId,
     type: "created",
@@ -165,7 +169,7 @@ export async function createCampaignAction(input: CreateCampaignInput) {
     leads: attached,
     message: canStart
       ? `Campaign started with ${attached} leads. The worker will begin dialing on its next tick.`
-      : input.saveAs === "schedule"
+      : canSchedule
         ? `Campaign scheduled with ${attached} leads.`
         : input.saveAs === "start"
           ? `Campaign saved with ${attached} leads. Import the leads before starting.`
@@ -259,7 +263,7 @@ export async function setCampaignStatusAction(campaignId: string, action: Campai
       .in("status", ["pending", "callback"]);
   }
 
-  await supabase.from("campaign_events").insert({
+  await createSupabaseAdminClient().from("campaign_events").insert({
     org_id: orgId,
     campaign_id: campaignId,
     type: action === "start" ? "started" : action === "resume" ? "resumed" : action === "pause" ? "paused" : "stopped",

@@ -169,9 +169,11 @@ The Python side is documented in `../PLATFORM_INTEGRATION.md`.
 
 ## 6. Deliberately not built yet
 
-- **Dograh is not integrated.** Campaign buttons are wired to UI feedback only. The schema
-  already stores `dograh_campaign_id`, `dograh_run_id`, `dograh_sync_status`, webhook inbox
-  and reconciliation job so the adapter can be dropped in without a migration.
+- **Campaign engine is integrated.** The Python worker in `../campaigns/` is adapted from
+  Dograh's campaign scheduling code (BSD-2; see `../NOTICE`). Start / pause / resume / stop
+  persist, and the worker claims leads, respects concurrency and calling windows, retries
+  failures and completes idle campaigns. It runs in **dry-run** mode until a SIP trunk is
+  connected, so call rows are created but no phone is dialed.
 - **Voice pipeline settings are applied** (STT, LLM, TTS, sensitivity, interruptions, max
   call length). Silence-timeout message, voicemail detection, end-call phrases and transfer
   are not wired yet.
@@ -181,9 +183,26 @@ The Python side is documented in `../PLATFORM_INTEGRATION.md`.
   only; `kb_chunks.embedding` and `match_chunks()` are ready for the worker.
 - Notification sending, calendar OAuth and billing are UI shells.
 
-## 6. Next steps
+## 7. Running the campaign worker
+
+```powershell
+# from the repository root, next to the voice agent
+.venv\Scripts\python.exe -m campaigns.worker
+```
+
+Required in the root `.env`: `CAMPAIGN_SUPABASE_URL`, `CAMPAIGN_SUPABASE_SERVICE_KEY`
+(copy from `dashboard/.env.local`). Optional: `CAMPAIGN_DIAL_MODE=dry_run|room|sip`,
+`CAMPAIGN_ORG_CONCURRENCY`, `CAMPAIGN_RATE_LIMIT_PER_SECOND`, `CAMPAIGN_POLL_SECONDS`.
+
+Smoke tests:
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests\test_campaign_engine.py -q
+.venv\Scripts\python.exe scripts\campaign_smoke.py
+```
+
+## 8. Next steps
 
 1. Import your real leads (CSV) and create the first campaign.
-2. Apply voice pipeline settings from the dashboard in the agent (`stt/llm/tts`).
-3. Wire the tool endpoints: availability, booking, knowledge search.
-4. Copy the Dograh campaign source in behind `campaigns` (adapter + webhook inbox).
+2. Wire the tool endpoints: availability, booking, knowledge search.
+3. Connect a SIP trunk and implement the `sip` dialer, then set `CAMPAIGN_DIAL_MODE=sip`.

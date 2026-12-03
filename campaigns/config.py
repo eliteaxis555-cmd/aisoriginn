@@ -71,7 +71,7 @@ class CampaignConfig:
                 0.1, _float("CAMPAIGN_RATE_LIMIT_PER_SECOND", 1.0)
             ),
             poll_seconds=max(0.5, _float("CAMPAIGN_POLL_SECONDS", 2.0)),
-            claim_timeout_seconds=max(10, _int("CAMPAIGN_CLAIM_TIMEOUT_SECONDS", 120)),
+            claim_timeout_seconds=max(10, _int("CAMPAIGN_CLAIM_TIMEOUT_SECONDS", 900)),
             from_number=os.environ.get("CAMPAIGN_FROM_NUMBER", "+910000000000").strip(),
             enabled=os.environ.get("CAMPAIGN_WORKER_ENABLED", "true").strip().lower()
             in _TRUE,

@@ -1,5 +1,9 @@
 # Campaign engine integration plan
 
+> **Status:** Phases 0–2 are implemented. The engine runs in **dry-run** mode
+> (real queue, concurrency, retries, completion; no telephony). Live dialing is
+> blocked on a SIP trunk. See section 12 for what was built.
+
 **Goal:** reuse the campaign scheduling/dispatch logic from the Dograh codebase
 (`github.com/dograh-hq/dograh`, BSD-2) inside Vaani. No Dograh service, no Dograh
 UI, no Dograh workflow agent, no Dograh branding in the product.
@@ -340,3 +344,71 @@ Dograh is BSD-2-Clause. Reusing and adapting the campaign code is allowed,
 including commercially, provided the copyright notice and license text are
 retained in the source distribution. We will add a short header to adapted files
 and a `NOTICE` entry; nothing appears in the product UI.
+
+---
+
+## 12. What was implemented (current)
+
+### Code
+
+| File | Purpose |
+|---|---|
+| `campaigns/config.py` | Env-driven worker configuration |
+| `campaigns/rest.py` | Supabase PostgREST client (service role) |
+| `campaigns/models.py` | Campaign / campaign-lead / lead views |
+| `campaigns/schedule.py` | Timezone + day/time window checks |
+| `campaigns/retry.py` | Failure classification and retry decision |
+| `campaigns/dispatcher.py` | Capacity, conditional claim, call creation, outcomes, retries |
+| `campaigns/orchestrator.py` | Worker loop, scheduled activation, stale recovery, completion |
+| `campaigns/dialer.py` | `dry_run` / `room` / `sip` dialing strategies |
+| `campaigns/worker.py` | Entry point |
+| `tests/test_campaign_engine.py` | Window + retry unit tests |
+| `scripts/campaign_smoke.py` | Real-Supabase end-to-end smoke test |
+| `NOTICE` | BSD-2 attribution for the adapted logic |
+
+### Dashboard
+
+- `campaigns/actions.ts` ? `setCampaignStatusAction(id, "start" | "pause" | "resume" | "stop")`
+  now persists real state, writes `campaign_events`, and marks remaining leads
+  skipped on stop.
+- `campaigns/[id]/campaign-controls.tsx` calls the action instead of faking it.
+- "Start now" in the wizard creates the campaign as `running` (import campaigns
+  stay drafts until rows exist).
+
+### How to run
+
+```powershell
+# terminal 1
+.venv\Scripts\python.exe agent.py dev
+
+# terminal 2
+.venv\Scripts\python.exe -m campaigns.worker
+```
+
+### Verified
+
+- `pytest tests/test_campaign_engine.py` ? 9 passed.
+- Dry-run smoke: 2 leads, concurrency 1 ? 2 calls, campaign completed, leads done.
+- Retry smoke: `no_answer`, max attempts 2 ? 4 calls, leads `no_answer` with 2 attempts.
+- Dashboard typecheck clean; all live routes return 200.
+- UI: **Start campaign** persists `running` and writes a `started` event; the worker
+  then creates calls and completes the campaign. **Stop** persists `stopped`,
+  writes a `stopped` event and marks pending leads `skipped`.
+- Campaign page shows the dry-run banner and no Dograh branding.
+
+### Schema note
+
+The `calls_finished` trigger has a pre-existing cast bug in its
+`campaign_leads` branch (`CASE` returns text, column is an enum). The worker
+therefore does not set `calls.campaign_lead_id`; it updates `campaign_leads`
+itself. Campaign counters (`dialed`, `answered`, `failed`) and
+`leads.call_count` still come from the trigger because `campaign_id` and
+`lead_id` are set. A future migration can fix the trigger and then the worker
+can rely on it again.
+
+### Still open
+
+- Live dialing: needs a SIP trunk + outbound number, then implement the `sip`
+  dialer and switch `CAMPAIGN_DIAL_MODE=sip`.
+- Campaign "Edit" and "Clone" remain disabled.
+- `room` mode exists but nobody answers; it is for plumbing tests only.

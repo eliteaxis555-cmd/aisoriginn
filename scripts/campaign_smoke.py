@@ -5,6 +5,10 @@ ticks, checks that calls were created and the campaign completed, then deletes
 everything it created.
 
     .venv\\Scripts\\python.exe scripts\\campaign_smoke.py
+
+Environment:
+    SMOKE_OUTCOME=completed|no_answer|busy|failed|voicemail
+    SMOKE_MAX_ATTEMPTS=1
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import asyncio
 import os
 import sys
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -29,7 +33,9 @@ ORG_ID = os.environ.get("SMOKE_ORG_ID", "106a833f-1472-418c-82e1-7112af389db3")
 AGENT_ID = os.environ.get("SMOKE_AGENT_ID", "da39a0c2-1ad3-469a-915c-74d4c026ef01")
 PHONES = [f"+9199999{DIGITS}1", f"+9199999{DIGITS}2"]
 OUTCOME = os.environ.get("SMOKE_OUTCOME", "completed").strip().lower()
-MAX_ATTEMPTS = int(os.environ.get("SMOKE_MAX_ATTEMPTS", "2" if OUTCOME != "completed" else "1"))
+MAX_ATTEMPTS = int(
+    os.environ.get("SMOKE_MAX_ATTEMPTS", "2" if OUTCOME != "completed" else "1")
+)
 EXPECTED_CALLS = len(PHONES) * MAX_ATTEMPTS
 
 
@@ -100,7 +106,9 @@ async def main() -> None:
 
         for _ in range(60):
             await orchestrator.tick()
-            row = await rest.select_one("campaigns", [("id", f"eq.{campaign_id}"), ("select", "status")])
+            row = await rest.select_one(
+                "campaigns", [("id", f"eq.{campaign_id}"), ("select", "status")]
+            )
             if row and row["status"] == "completed":
                 break
             await asyncio.sleep(0.2)
@@ -109,7 +117,9 @@ async def main() -> None:
             "calls",
             [("campaign_id", f"eq.{campaign_id}"), ("select", "id,status,outcome,to_number")],
         )
-        final = await rest.select_one("campaigns", [("id", f"eq.{campaign_id}"), ("select", "status,dialed,answered")])
+        final = await rest.select_one(
+            "campaigns", [("id", f"eq.{campaign_id}"), ("select", "status,dialed,answered")]
+        )
         leads_after = await rest.select(
             "campaign_leads",
             [("campaign_id", f"eq.{campaign_id}"), ("select", "status,attempts")],

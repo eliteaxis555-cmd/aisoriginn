@@ -8,9 +8,13 @@ representation tells us whether this worker won the row.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Iterable, Optional
 
 import httpx
+
+RETRYABLE_STATUS = (429, 502, 503, 504)
+MAX_ATTEMPTS = 3
 
 
 class RestError(RuntimeError):
@@ -46,20 +50,40 @@ class SupabaseRest:
         params: Optional[Iterable[tuple[str, str]]] = None,
         json: Any = None,
         prefer: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
     ) -> httpx.Response:
-        headers: dict[str, str] = {}
+        request_headers = dict(headers or {})
         if prefer:
-            headers["Prefer"] = prefer
-        response = await self._client.request(
-            method,
-            f"/{table}",
-            params=list(params or []),
-            json=json,
-            headers=headers,
-        )
-        if response.status_code >= 400:
-            raise RestError(response.status_code, response.text)
-        return response
+            request_headers["Prefer"] = prefer
+
+        last_error: Exception | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                response = await self._client.request(
+                    method,
+                    f"/{table}",
+                    params=list(params or []),
+                    json=json,
+                    headers=request_headers,
+                )
+            except httpx.TransportError as exc:
+                # Supabase closes idle keep-alive connections; a retry is safe
+                # because every write the worker makes is idempotent/conditional.
+                last_error = exc
+                if attempt == MAX_ATTEMPTS - 1:
+                    raise
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+
+            if response.status_code in RETRYABLE_STATUS and attempt < MAX_ATTEMPTS - 1:
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+
+            if response.status_code >= 400:
+                raise RestError(response.status_code, response.text)
+            return response
+
+        raise last_error or RuntimeError("request failed")
 
     # ------------------------------------------------------------------
     # Table helpers
@@ -123,14 +147,12 @@ class SupabaseRest:
         table: str,
         params: Optional[Iterable[tuple[str, str]]] = None,
     ) -> int:
-        response = await self._client.request(
+        response = await self._request(
             "GET",
-            f"/{table}",
+            table,
             params=[*(params or []), ("select", "*")],
             headers={"Prefer": "count=exact", "Range-Unit": "items", "Range": "0-0"},
         )
-        if response.status_code >= 400:
-            raise RestError(response.status_code, response.text)
         content_range = response.headers.get("content-range", "")
         if "/" in content_range:
             total = content_range.rsplit("/", 1)[-1]

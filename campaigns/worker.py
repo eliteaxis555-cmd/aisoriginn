@@ -23,11 +23,21 @@ log = structlog.get_logger(__name__)
 
 def _configure_logging() -> None:
     import logging
+    import sys
+
+    # Windows consoles default to cp1252; campaign logs can contain non-ASCII
+    # text from Supabase/httpx errors. Never let logging kill the worker.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 async def main() -> None:

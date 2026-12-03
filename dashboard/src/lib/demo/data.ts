@@ -1095,7 +1095,7 @@ export const DEMO_KB_CHUNKS: KbChunk[] = DEMO_KB_DOCUMENTS.filter((doc) => doc.s
 
 export const DEMO_INTEGRATIONS: Integration[] = [
   { id: "int_livekit", org_id: DEMO_ORG.id, kind: "livekit", name: "LiveKit Cloud", config: { url: "wss://srivaastu.livekit.cloud", project: "srivaastu-prod" }, status: "connected", last_checked_at: iso(0, 9, 58), last_error: null },
-  { id: "int_dograh", org_id: DEMO_ORG.id, kind: "dograh", name: "Dograh campaign engine", config: { base_url: "https://campaigns.srivaastu.in", version: "1.4.0" }, status: "connected", last_checked_at: iso(0, 9, 57), last_error: null },
+  { id: "int_dograh", org_id: DEMO_ORG.id, kind: "dograh", name: "Campaign engine", config: { base_url: "https://campaigns.srivaastu.in", version: "1.4.0" }, status: "connected", last_checked_at: iso(0, 9, 57), last_error: null },
   { id: "int_calendar", org_id: DEMO_ORG.id, kind: "calendar", name: "Google Calendar", config: { account: "sitevisits@srivaastu.in" }, status: "connected", last_checked_at: iso(0, 9, 50), last_error: null },
   { id: "int_whatsapp", org_id: DEMO_ORG.id, kind: "whatsapp", name: "WhatsApp Business", config: { number: "+918008765432" }, status: "error", last_checked_at: iso(0, 8, 40), last_error: "Template 'reminder_2h' rejected: variable mismatch at {{2}}." },
   { id: "int_crm", org_id: DEMO_ORG.id, kind: "crm", name: "Zoho CRM", config: { org: "srivaastu" }, status: "disconnected", last_checked_at: null, last_error: null },
@@ -1143,7 +1143,7 @@ export const DEMO_TEMPLATES: NotificationTemplate[] = [
 
 export const DEMO_API_KEYS: ApiKey[] = [
   { id: "key_1", org_id: DEMO_ORG.id, name: "Website lead form", prefix: "vna_live_9f2c", scopes: ["leads:write"], last_used_at: iso(0, 8, 12), created_at: iso(90), revoked_at: null },
-  { id: "key_2", org_id: DEMO_ORG.id, name: "Dograh webhook", prefix: "vna_live_4a71", scopes: ["calls:write", "campaigns:read"], last_used_at: iso(0, 9, 57), created_at: iso(60), revoked_at: null },
+  { id: "key_2", org_id: DEMO_ORG.id, name: "Campaign worker webhook", prefix: "vna_live_4a71", scopes: ["calls:write", "campaigns:read"], last_used_at: iso(0, 9, 57), created_at: iso(60), revoked_at: null },
 ];
 
 export const DEMO_AUDIT: AuditEntry[] = [

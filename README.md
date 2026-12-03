@@ -10,10 +10,11 @@
 ```
 telugu-voice-agent/
 ├── agent.py                    ← Main entry point (LiveKit agent)
-├── requirements.txt            ← Pinned dependencies (DO NOT upgrade without re-verifying)
+├── requirements.txt            ← Top-level runtime dependencies (livekit 1.8.x)
+├── requirements.lock.txt       ← Exact working set for deployment
+├── Dockerfile                  ← Production image (Python 3.11 + system audio libs)
+├── DEPLOYMENT.md               ← Server/Docker deployment guide
 ├── .env.example                ← Copy to .env and fill API keys
-├── assets/
-│   └── greeting.wav            ← Prerecorded Telugu greeting (16kHz mono 16-bit PCM)
 ├── core/
 │   ├── session.py              ← Session state: facts, turn_id, transcripts
 │   ├── turn_detector.py        ← Soniox STT endpointing → turn gate
@@ -44,8 +45,11 @@ telugu-voice-agent/
 ### 1. Install dependencies
 
 ```bash
-pip install -r requirements.txt
+# exact tested set (recommended, especially on a server)
+pip install -r requirements.lock.txt
 ```
+
+Requires **Python 3.11**. For Docker/systemd deployment see `DEPLOYMENT.md`.
 
 ### 2. Configure environment
 

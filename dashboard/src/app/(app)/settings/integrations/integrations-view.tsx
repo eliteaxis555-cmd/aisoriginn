@@ -166,7 +166,7 @@ export function IntegrationsView({
             </span>
           ))}
           <span className="ml-auto text-[10.5px] text-subtle-foreground">
-            Supabase is the system of record. Dograh owns execution state only.
+            Supabase is the system of record. The campaign worker owns execution state only.
           </span>
         </CardContent>
       </Card>

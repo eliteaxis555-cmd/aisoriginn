@@ -15,12 +15,13 @@ import {
 } from "lucide-react";
 
 import { getCampaign, getSessionContext } from "@/lib/data";
-import { CAMPAIGN_STATUS, LEAD_STATUS, SYNC_STATUS } from "@/lib/constants";
+import { CAMPAIGN_STATUS, LEAD_STATUS } from "@/lib/constants";
 import { formatCurrency, formatDate, formatDateTime, formatNumber, formatPercent, pct } from "@/lib/format";
 import { PageHeader } from "@/components/app/page-header";
 import { StatusBadge } from "@/components/app/status-badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Alert } from "@/components/ui/alert";
 import { CampaignControls } from "./campaign-controls";
 import { CampaignTabs } from "./campaign-tabs";
 
@@ -67,7 +68,6 @@ export default async function CampaignDetailPage({ params }: { params: Promise<{
         meta={
           <>
             <StatusBadge meta={CAMPAIGN_STATUS[campaign.status]} size="lg" />
-            <StatusBadge meta={SYNC_STATUS[campaign.dograh_sync_status]} showDot={false} size="lg" />
             {campaign.direction === "inbound" ? (
               <Badge tone="info">Inbound</Badge>
             ) : (
@@ -77,6 +77,13 @@ export default async function CampaignDetailPage({ params }: { params: Promise<{
         }
         actions={canManage ? <CampaignControls campaign={campaign} /> : null}
       />
+
+      {process.env.CAMPAIGN_DIAL_MODE !== "sip" ? (
+        <Alert tone="warning" title="Dry-run dialing" className="mb-4">
+          Telephony is not connected yet. Starting this campaign runs the real queue, concurrency and retry
+          engine, but no phone is dialed.
+        </Alert>
+      ) : null}
 
       {/* Stat strip */}
       <div className="mb-4 grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-card sm:grid-cols-4 sm:divide-y-0 xl:grid-cols-8">
@@ -169,16 +176,16 @@ export default async function CampaignDetailPage({ params }: { params: Promise<{
             </CardHeader>
             <CardContent className="space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11.5px] text-muted-foreground">Dograh</span>
-                <StatusBadge meta={SYNC_STATUS[campaign.dograh_sync_status]} showDot={false} size="sm" />
+                <span className="text-[11.5px] text-muted-foreground">Worker</span>
+                <StatusBadge meta={CAMPAIGN_STATUS[campaign.status]} showDot={false} size="sm" />
               </div>
               <div className="rounded-md border border-border bg-surface-muted/50 p-2.5 font-mono text-[10.5px] text-muted-foreground">
-                <p>campaign_id: {campaign.dograh_campaign_id ?? "not linked"}</p>
-                <p>leads_synced: {leads.length}</p>
+                <p>campaign_id: {campaign.id}</p>
+                <p>leads_queued: {leads.length}</p>
               </div>
               <p className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
                 <ShieldCheck className="mt-0.5 size-3 shrink-0" />
-                Supabase is the source of truth. Execution state is mirrored from the engine.
+                Supabase is the source of truth. The campaign worker reads this queue and writes call rows.
               </p>
               <div className="flex items-center justify-between border-t border-border pt-2">
                 <span className="text-[11.5px] text-muted-foreground">Booked rate</span>
