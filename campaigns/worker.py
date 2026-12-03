@@ -8,6 +8,7 @@ Run it next to the voice agent:
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 
 import structlog
@@ -40,12 +41,35 @@ def _configure_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+async def _start_health_server(port: int) -> asyncio.AbstractServer:
+    """Minimal HTTP 200 health server when deployed as a Web Service with PORT set."""
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.read(1024)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_handle, "0.0.0.0", port)
+    log.info("campaign.health_server_listening", port=port)
+    return server
+
+
 async def main() -> None:
     _configure_logging()
     config = CampaignConfig.from_env()
     if not config.enabled:
         log.info("campaign.worker_disabled")
         return
+
+    health_server: asyncio.AbstractServer | None = None
+    port_str = os.environ.get("PORT", "").strip()
+    if port_str:
+        health_server = await _start_health_server(int(port_str))
 
     rest = SupabaseRest(config.rest_url, config.service_key)
     dialer = build_dialer(config)
@@ -63,6 +87,9 @@ async def main() -> None:
     try:
         await orchestrator.run()
     finally:
+        if health_server is not None:
+            health_server.close()
+            await health_server.wait_closed()
         await rest.aclose()
         log.info("campaign.worker_stopped")
 
