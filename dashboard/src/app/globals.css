@@ -1,0 +1,245 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* ------------------------------------------------------------------
+   Design tokens. Never hard-code colors in components — use these.
+   Telugu content uses Noto Sans Telugu with a taller line height.
+   ------------------------------------------------------------------ */
+
+:root {
+  --radius: 0.5rem; /* 8px controls */
+  --radius-card: 0.75rem;
+
+  --background: oklch(0.984 0.003 264);
+  --foreground: oklch(0.208 0.02 265);
+
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.208 0.02 265);
+
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.208 0.02 265);
+
+  --surface: oklch(1 0 0);
+  --surface-muted: oklch(0.968 0.005 264);
+
+  --muted: oklch(0.968 0.005 264);
+  --muted-foreground: oklch(0.522 0.017 264);
+
+  --subtle-foreground: oklch(0.65 0.014 264);
+
+  --border: oklch(0.912 0.007 264);
+  --input: oklch(0.9 0.008 264);
+  --ring: oklch(0.545 0.19 277);
+
+  --primary: oklch(0.515 0.196 277);
+  --primary-foreground: oklch(0.99 0.005 277);
+  --primary-soft: oklch(0.955 0.028 277);
+  --primary-soft-foreground: oklch(0.44 0.19 277);
+
+  --accent: oklch(0.958 0.02 277);
+  --accent-foreground: oklch(0.32 0.12 277);
+
+  --success: oklch(0.6 0.135 156);
+  --success-soft: oklch(0.955 0.045 156);
+  --success-foreground: oklch(0.42 0.11 156);
+
+  --warning: oklch(0.72 0.155 72);
+  --warning-soft: oklch(0.965 0.055 82);
+  --warning-foreground: oklch(0.48 0.13 62);
+
+  --danger: oklch(0.578 0.205 25);
+  --danger-soft: oklch(0.958 0.035 25);
+  --danger-foreground: oklch(0.48 0.19 25);
+
+  --info: oklch(0.6 0.135 238);
+  --info-soft: oklch(0.958 0.035 238);
+  --info-foreground: oklch(0.44 0.13 238);
+
+  --chart-1: oklch(0.545 0.19 277);
+  --chart-2: oklch(0.62 0.14 180);
+  --chart-3: oklch(0.72 0.15 72);
+  --chart-4: oklch(0.6 0.16 20);
+  --chart-5: oklch(0.55 0.11 240);
+
+  --sidebar: oklch(0.185 0.018 268);
+  --sidebar-foreground: oklch(0.9 0.01 268);
+  --sidebar-muted: oklch(0.65 0.014 268);
+  --sidebar-accent: oklch(0.255 0.028 272);
+  --sidebar-border: oklch(0.29 0.02 270);
+  --sidebar-primary: oklch(0.72 0.16 280);
+}
+
+.dark {
+  --background: oklch(0.158 0.012 268);
+  --foreground: oklch(0.94 0.008 268);
+
+  --card: oklch(0.196 0.016 268);
+  --card-foreground: oklch(0.94 0.008 268);
+
+  --popover: oklch(0.215 0.017 268);
+  --popover-foreground: oklch(0.94 0.008 268);
+
+  --surface: oklch(0.196 0.016 268);
+  --surface-muted: oklch(0.232 0.018 268);
+
+  --muted: oklch(0.245 0.018 268);
+  --muted-foreground: oklch(0.72 0.014 268);
+
+  --subtle-foreground: oklch(0.6 0.013 268);
+
+  --border: oklch(0.29 0.018 268);
+  --input: oklch(0.33 0.02 268);
+  --ring: oklch(0.7 0.15 280);
+
+  --primary: oklch(0.72 0.16 280);
+  --primary-foreground: oklch(0.17 0.03 277);
+  --primary-soft: oklch(0.29 0.06 277);
+  --primary-soft-foreground: oklch(0.85 0.08 280);
+
+  --accent: oklch(0.275 0.04 277);
+  --accent-foreground: oklch(0.9 0.03 277);
+
+  --success: oklch(0.7 0.13 156);
+  --success-soft: oklch(0.27 0.05 156);
+  --success-foreground: oklch(0.85 0.1 156);
+
+  --warning: oklch(0.8 0.14 78);
+  --warning-soft: oklch(0.3 0.05 78);
+  --warning-foreground: oklch(0.89 0.1 82);
+
+  --danger: oklch(0.68 0.19 25);
+  --danger-soft: oklch(0.29 0.06 25);
+  --danger-foreground: oklch(0.88 0.09 25);
+
+  --info: oklch(0.72 0.12 238);
+  --info-soft: oklch(0.28 0.045 238);
+  --info-foreground: oklch(0.87 0.07 238);
+
+  --chart-1: oklch(0.72 0.16 280);
+  --chart-2: oklch(0.72 0.13 180);
+  --chart-3: oklch(0.8 0.14 78);
+  --chart-4: oklch(0.68 0.17 20);
+  --chart-5: oklch(0.7 0.11 240);
+
+  --sidebar: oklch(0.145 0.012 268);
+  --sidebar-foreground: oklch(0.9 0.01 268);
+  --sidebar-muted: oklch(0.62 0.014 268);
+  --sidebar-accent: oklch(0.235 0.026 272);
+  --sidebar-border: oklch(0.26 0.018 270);
+  --sidebar-primary: oklch(0.75 0.15 280);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-subtle-foreground: var(--subtle-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-soft: var(--primary-soft);
+  --color-primary-soft-foreground: var(--primary-soft-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-foreground: var(--danger-foreground);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-info-foreground: var(--info-foreground);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-muted: var(--sidebar-muted);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-primary: var(--sidebar-primary);
+
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-telugu: var(--font-noto-telugu), var(--font-inter), sans-serif;
+
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: var(--radius-card);
+  --radius-xl: calc(var(--radius-card) + 4px);
+
+  --text-2xs: 0.6875rem;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  /* Telugu must never be clipped mid-glyph and needs more vertical room. */
+  :lang(te),
+  .font-telugu {
+    font-family: var(--font-telugu);
+    line-height: 1.7;
+  }
+
+  ::selection {
+    @apply bg-primary/20;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-ring/60 ring-offset-2 ring-offset-background;
+  }
+}
+
+@layer utilities {
+  .tabular {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+  }
+
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  .grid-lines {
+    background-image: linear-gradient(to right, var(--border) 1px, transparent 1px);
+    background-size: 25% 100%;
+  }
+}
+
+/* Recharts tooltips inherit the card surface */
+.recharts-default-tooltip {
+  border-radius: var(--radius-card) !important;
+  border: 1px solid var(--border) !important;
+  background-color: var(--popover) !important;
+  color: var(--popover-foreground) !important;
+  box-shadow: 0 8px 24px -12px rgb(0 0 0 / 0.25);
+  font-size: 12px;
+}

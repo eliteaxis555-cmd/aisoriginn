@@ -23,6 +23,8 @@ cartesia==1.4.1
 # Utility
 python-dotenv==1.0.1
 structlog==24.4.0
+httpx==0.28.1
+tzdata==2025.2
 
 # Testing
 pytest==8.3.2

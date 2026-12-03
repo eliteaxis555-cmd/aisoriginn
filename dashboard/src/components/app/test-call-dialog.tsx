@@ -1,0 +1,301 @@
+"use client";
+
+import * as React from "react";
+import { useRouter } from "next/navigation";
+import {
+  AudioLines,
+  Loader2,
+  Mic,
+  MicOff,
+  PhoneOff,
+  Radio,
+  TriangleAlert,
+} from "lucide-react";
+import { Room, RoomEvent, Track } from "livekit-client";
+
+import { cn } from "@/lib/utils";
+import { formatClock } from "@/lib/format";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Alert } from "@/components/ui/alert";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+type Status = "idle" | "connecting" | "waiting" | "live" | "ended" | "error";
+
+export function TestCallDialog({
+  open,
+  onOpenChange,
+  agentId,
+  agentName,
+  leadId,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  agentId: string;
+  agentName: string;
+  leadId?: string;
+}) {
+  const router = useRouter();
+  const [status, setStatus] = React.useState<Status>("idle");
+  const [error, setError] = React.useState("");
+  const [seconds, setSeconds] = React.useState(0);
+  const [muted, setMuted] = React.useState(false);
+  const [agentPresent, setAgentPresent] = React.useState(false);
+  const [roomName, setRoomName] = React.useState("");
+  const [meetUrl, setMeetUrl] = React.useState("");
+
+  const roomRef = React.useRef<Room | null>(null);
+  const audioRef = React.useRef<HTMLDivElement | null>(null);
+
+  const cleanup = React.useCallback(async () => {
+    const room = roomRef.current;
+    roomRef.current = null;
+    if (room) {
+      try {
+        await room.disconnect();
+      } catch {
+        // already disconnected
+      }
+    }
+    audioRef.current?.replaceChildren();
+  }, []);
+
+  React.useEffect(() => {
+    if (!open) {
+      void cleanup();
+      setStatus("idle");
+      setSeconds(0);
+      setError("");
+      setAgentPresent(false);
+      setMuted(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const start = async () => {
+      setStatus("connecting");
+      setError("");
+      try {
+        const response = await fetch("/api/livekit/test-call", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agentId, leadId }),
+        });
+        const payload = (await response.json()) as {
+          url?: string;
+          token?: string;
+          room?: string;
+          meetUrl?: string;
+          error?: string;
+        };
+        if (!response.ok || !payload.url || !payload.token) {
+          throw new Error(payload.error ?? "Could not create the test room.");
+        }
+        if (cancelled) return;
+
+        setRoomName(payload.room ?? "");
+        setMeetUrl(payload.meetUrl ?? "");
+
+        console.log("[test-call] room created", payload.room);
+        const room = new Room({ adaptiveStream: true, dynacast: true });
+        roomRef.current = room;
+
+        room.on(RoomEvent.TrackSubscribed, (track) => {
+          if (track.kind === Track.Kind.Audio && audioRef.current) {
+            const element = track.attach();
+            element.autoplay = true;
+            audioRef.current.appendChild(element);
+          }
+        });
+        room.on(RoomEvent.TrackUnsubscribed, (track) => {
+          track.detach().forEach((element) => element.remove());
+        });
+        room.on(RoomEvent.ParticipantConnected, () => setAgentPresent(true));
+        room.on(RoomEvent.ParticipantDisconnected, () => setAgentPresent(false));
+        room.on(RoomEvent.Disconnected, () => setStatus((value) => (value === "ended" ? value : "ended")));
+
+        console.log("[test-call] connecting", payload.url);
+        await Promise.race([
+          room.connect(payload.url, payload.token),
+          new Promise((_, reject) =>
+            window.setTimeout(() => reject(new Error("Timed out connecting to LiveKit after 12s.")), 12000),
+          ),
+        ]);
+        if (cancelled) {
+          await room.disconnect();
+          return;
+        }
+
+        // Advance the UI immediately; microphone and audio start in the background
+        // so a slow permission prompt can never leave the dialog stuck on "Connecting".
+        setAgentPresent(room.remoteParticipants.size > 0);
+        setStatus("waiting");
+
+        void room.startAudio().catch(() => undefined);
+        void room.localParticipant.setMicrophoneEnabled(true).catch(() => {
+          setError("Microphone could not start. Allow microphone access in the browser and try again.");
+        });
+      } catch (cause) {
+        if (cancelled) return;
+        const message = cause instanceof Error ? cause.message : "Could not start the call.";
+        setError(
+          message.includes("Permission") || message.includes("NotAllowed")
+            ? "Microphone permission was blocked. Allow the microphone in Chrome and try again."
+            : message,
+        );
+        setStatus("error");
+      }
+    };
+
+    void start();
+
+    return () => {
+      cancelled = true;
+      void cleanup();
+    };
+  }, [open, agentId, leadId, cleanup]);
+
+  // Timer + agent presence
+  React.useEffect(() => {
+    if (!open) return;
+    const timer = window.setInterval(() => {
+      setSeconds((value) => value + 1);
+      const room = roomRef.current;
+      if (room) {
+        const present = room.remoteParticipants.size > 0;
+        setAgentPresent(present);
+        setStatus((current) => {
+          if (current === "waiting" && present) return "live";
+          if (current === "live" && !present) return "waiting";
+          return current;
+        });
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [open]);
+
+  const endCall = async () => {
+    setStatus("ended");
+    await cleanup();
+    onOpenChange(false);
+    // Give the agent a moment to post call.ended, then refresh the lists.
+    window.setTimeout(() => router.refresh(), 1500);
+  };
+
+  const toggleMute = async () => {
+    const room = roomRef.current;
+    if (!room) return;
+    const next = !muted;
+    await room.localParticipant.setMicrophoneEnabled(!next);
+    setMuted(next);
+  };
+
+  const statusMeta: Record<Status, { label: string; tone: "muted" | "info" | "success" | "danger" }> = {
+    idle: { label: "Starting", tone: "muted" },
+    connecting: { label: "Connecting", tone: "info" },
+    waiting: { label: "Waiting for agent", tone: "info" },
+    live: { label: "Live", tone: "success" },
+    ended: { label: "Ended", tone: "muted" },
+    error: { label: "Failed", tone: "danger" },
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : void endCall())}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <AudioLines className="size-4 text-primary" /> Test call
+          </DialogTitle>
+          <DialogDescription>{agentName}</DialogDescription>
+        </DialogHeader>
+
+        <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-surface-muted/30 px-4 py-6">
+          <div
+            className={cn(
+              "relative grid size-20 place-items-center rounded-full",
+              status === "live"
+                ? "bg-success-soft text-success-foreground"
+                : status === "error"
+                  ? "bg-danger-soft text-danger-foreground"
+                  : "bg-primary-soft text-primary-soft-foreground",
+            )}
+          >
+            {status === "connecting" ? (
+              <Loader2 className="size-7 animate-spin" />
+            ) : status === "live" ? (
+              <Radio className="size-7" />
+            ) : (
+              <Mic className="size-7" />
+            )}
+            {status === "live" ? (
+              <span className="absolute inset-0 animate-ping rounded-full border-2 border-success/30" />
+            ) : null}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Badge tone={statusMeta[status].tone} size="lg">
+              {statusMeta[status].label}
+            </Badge>
+            <span className="tabular text-[13px] text-muted-foreground">{formatClock(seconds)}</span>
+          </div>
+
+          <p className="text-center text-[11.5px] text-muted-foreground">
+            {status === "connecting" && "Creating a LiveKit room and joining…"}
+            {status === "waiting" && "You are in the room. The agent joins in a few seconds."}
+            {status === "live" && "Speak in Telugu or English. The agent is listening."}
+            {status === "ended" && "Call ended."}
+            {status === "error" && "The call could not start."}
+          </p>
+
+          {roomName ? (
+            <p className="font-mono text-[10px] text-subtle-foreground">{roomName}</p>
+          ) : null}
+          {meetUrl ? (
+            <a
+              href={meetUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="text-[10.5px] font-medium text-primary hover:underline"
+            >
+              Trouble connecting? Open the room in a new tab
+            </a>
+          ) : null}
+        </div>
+
+        {error ? (
+          <Alert tone="danger" title="Could not start the call" icon={TriangleAlert}>
+            {error}
+          </Alert>
+        ) : null}
+
+        <div ref={audioRef} className="hidden" aria-hidden />
+
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            className="flex-1"
+            onClick={toggleMute}
+            disabled={status === "error" || status === "connecting"}
+          >
+            {muted ? <MicOff /> : <Mic />} {muted ? "Unmute" : "Mute"}
+          </Button>
+          <Button variant="destructive" className="flex-1" onClick={endCall}>
+            <PhoneOff /> End call
+          </Button>
+        </div>
+
+        <p className="text-center text-[10.5px] text-subtle-foreground">
+          Test calls are marked as tests and excluded from reports. The transcript appears under Calls after you
+          hang up.
+        </p>
+      </DialogContent>
+    </Dialog>
+  );
+}

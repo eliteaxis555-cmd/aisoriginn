@@ -1,0 +1,295 @@
+"""
+Platform client: the bridge between the LiveKit agent and the Vaani dashboard.
+
+The agent never talks to Supabase. It authenticates with its own per-agent
+secret and calls three endpoints:
+
+    GET  /api/agent/v1/config
+    GET  /api/agent/v1/lead-context
+    POST /api/agent/v1/events
+
+Everything is best-effort: if the platform is unreachable the call still runs.
+Set PLATFORM_ENABLED=false (or omit the env vars) to disable it entirely.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import httpx
+import structlog
+
+log = structlog.get_logger(__name__)
+
+_TRUE = ("true", "1", "yes", "on")
+
+
+@dataclass
+class PlatformContext:
+    """Identifiers for the current call, resolved from room metadata or env."""
+
+    call_id: Optional[str] = None
+    lead_id: Optional[str] = None
+    campaign_id: Optional[str] = None
+    room: Optional[str] = None
+    is_test: bool = False
+
+
+def parse_metadata(raw: Optional[str]) -> dict[str, Any]:
+    """LiveKit dispatch metadata is a JSON object, but may be empty or malformed."""
+    if not raw:
+        return {}
+    raw = raw.strip()
+    if not raw.startswith("{"):
+        return {}
+    try:
+        value = json.loads(raw)
+        return value if isinstance(value, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def resolve_context(job_metadata: Optional[str], room_metadata: Optional[str], room_name: Optional[str]) -> PlatformContext:
+    meta = parse_metadata(job_metadata) or parse_metadata(room_metadata)
+    return PlatformContext(
+        call_id=str(meta["call_id"]) if meta.get("call_id") else os.environ.get("PLATFORM_CALL_ID"),
+        lead_id=str(meta["lead_id"]) if meta.get("lead_id") else os.environ.get("PLATFORM_LEAD_ID"),
+        campaign_id=str(meta["campaign_id"]) if meta.get("campaign_id") else os.environ.get("PLATFORM_CAMPAIGN_ID"),
+        room=room_name,
+        is_test=bool(meta.get("is_test"))
+        or os.environ.get("PLATFORM_IS_TEST", "").strip().lower() in _TRUE,
+    )
+
+
+class PlatformClient:
+    def __init__(self, base_url: str, agent_id: str, secret: str, timeout: float = 6.0) -> None:
+        self.enabled = True
+        self.agent_id = agent_id
+        self._client = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            headers={"Authorization": f"Bearer {secret}"},
+            timeout=httpx.Timeout(timeout, connect=3.0),
+        )
+
+    @classmethod
+    def disabled(cls) -> "PlatformClient":
+        instance = cls.__new__(cls)
+        instance.enabled = False
+        instance.agent_id = ""
+        instance._client = None  # type: ignore[assignment]
+        return instance
+
+    @classmethod
+    def from_env(cls) -> "PlatformClient":
+        enabled = os.environ.get("PLATFORM_ENABLED", "").strip().lower() in _TRUE
+        base_url = os.environ.get("PLATFORM_BASE_URL", "").strip()
+        agent_id = os.environ.get("PLATFORM_AGENT_ID", "").strip()
+        secret = os.environ.get("PLATFORM_AGENT_SECRET", "").strip()
+        if not (enabled and base_url and agent_id and secret):
+            return cls.disabled()
+        log.info("platform.client_enabled", base_url=base_url, agent_id=agent_id)
+        return cls(base_url, agent_id, secret)
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+    # ------------------------------------------------------------------
+    # Reads
+    # ------------------------------------------------------------------
+    async def get_config(self) -> Optional[dict[str, Any]]:
+        if not self.enabled:
+            return None
+        try:
+            response = await self._client.get("/api/agent/v1/config")
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:
+            log.warning("platform.config_failed", error=str(exc))
+            return None
+
+    async def get_lead_context(
+        self, lead_id: str, call_id: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        if not self.enabled:
+            return None
+        params = {"lead_id": lead_id}
+        if call_id:
+            params["call_id"] = call_id
+        try:
+            response = await self._client.get("/api/agent/v1/lead-context", params=params)
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:
+            log.warning("platform.lead_context_failed", error=str(exc), lead_id=lead_id)
+            return None
+
+    # ------------------------------------------------------------------
+    # Writes
+    # ------------------------------------------------------------------
+    async def _post_event(
+        self,
+        event: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+    ) -> Optional[dict[str, Any]]:
+        if not self.enabled:
+            return None
+        body = {"event": event, "idempotency_key": idempotency_key, **payload}
+        try:
+            response = await self._client.post("/api/agent/v1/events", json=body)
+            response.raise_for_status()
+            return response.json()
+        except Exception as exc:
+            log.warning("platform.event_failed", event=event, error=str(exc))
+            return None
+
+    async def call_started(
+        self,
+        ctx: PlatformContext,
+        lead: Optional[dict[str, Any]] = None,
+        direction: str = "outbound",
+    ) -> Optional[dict[str, Any]]:
+        lead_phone = ((lead or {}).get("lead") or {}).get("phone")
+        from_number = os.environ.get("PLATFORM_FROM_NUMBER", "+910000000000")
+        to_number = lead_phone or os.environ.get("PLATFORM_TO_NUMBER", "+910000000001")
+        if direction == "inbound":
+            from_number, to_number = to_number, from_number
+        return await self._post_event(
+            "call.started",
+            {
+                "call_id": ctx.call_id,
+                "lead_id": ctx.lead_id,
+                "campaign_id": ctx.campaign_id,
+                "room": ctx.room,
+                "direction": direction,
+                "from_number": from_number,
+                "to_number": to_number,
+                "is_test": ctx.is_test,
+            },
+            idempotency_key=f"{ctx.call_id or ctx.room}:call.started",
+        )
+
+    async def call_ended(
+        self,
+        ctx: PlatformContext,
+        call_data: dict[str, Any],
+        status: str = "COMPLETED",
+    ) -> Optional[dict[str, Any]]:
+        payload = build_call_ended_payload(ctx, call_data, status=status)
+        return await self._post_event(
+            "call.ended",
+            payload,
+            idempotency_key=f"{ctx.call_id or ctx.room}:call.ended",
+        )
+
+
+# ----------------------------------------------------------------------
+# Mapping the agent's call log to the platform's call schema
+# ----------------------------------------------------------------------
+
+_QUALIFICATION_INTENT = {
+    "FULLY_QUALIFIED": 85,
+    "QUALIFIED": 70,
+    "PARTIALLY_QUALIFIED": 45,
+    "UNQUALIFIED": 20,
+    "OPTED_OUT": 5,
+}
+
+
+def build_call_ended_payload(
+    ctx: PlatformContext,
+    call_data: dict[str, Any],
+    status: str = "COMPLETED",
+) -> dict[str, Any]:
+    facts = call_data.get("lead_facts") or {}
+    qualification = str(facts.get("qualification_status") or "UNQUALIFIED")
+    opted_out = bool(facts.get("opted_out"))
+    consent = facts.get("consent")
+
+    duration = float(call_data.get("duration_seconds") or 0)
+    turns_raw = call_data.get("turns") or []
+    turn_starts = [
+        int(turn.get("timestamp_start_ms") or 0)
+        for turn in turns_raw
+        if turn.get("timestamp_start_ms") is not None
+    ]
+    t0 = min(turn_starts) if turn_starts else 0
+
+    turns: list[dict[str, Any]] = []
+    for turn in turns_raw:
+        user_text = (turn.get("caller_raw_transcript") or "").strip()
+        agent_text = (turn.get("agent_response") or "").strip()
+        start = int(turn.get("timestamp_start_ms") or 0)
+        end = int(turn.get("timestamp_end_ms") or 0)
+        if user_text:
+            turns.append(
+                {
+                    "role": "user",
+                    "text": user_text,
+                    "start_ms": max(0, start - t0),
+                    "end_ms": max(0, end - t0),
+                }
+            )
+        if agent_text and agent_text != "[LLM Generation]":
+            turns.append(
+                {
+                    "role": "agent",
+                    "text": agent_text,
+                    "start_ms": max(0, end - t0),
+                    "end_ms": max(0, end - t0),
+                }
+            )
+
+    if opted_out:
+        outcome = "not_interested"
+    elif qualification in ("FULLY_QUALIFIED", "QUALIFIED", "PARTIALLY_QUALIFIED"):
+        outcome = "interested"
+    else:
+        outcome = "unknown"
+
+    extracted = {
+        "location": facts.get("location"),
+        "budget_max": facts.get("budget_rupees"),
+        "budget": facts.get("budget_formatted"),
+        "property_type": facts.get("property_type"),
+        "timeline": facts.get("timeline"),
+        "intent_score": _QUALIFICATION_INTENT.get(qualification, 20),
+    }
+    extracted = {key: value for key, value in extracted.items() if value not in (None, "", [])}
+
+    summary_parts = [
+        str(facts.get("qualification_description") or "Call completed."),
+    ]
+    if facts.get("location"):
+        summary_parts.append(f"Location: {facts['location']}.")
+    if facts.get("budget_formatted"):
+        summary_parts.append(f"Budget: {facts['budget_formatted']}.")
+    if facts.get("property_type"):
+        summary_parts.append(f"Property: {facts['property_type']}.")
+    if facts.get("timeline"):
+        summary_parts.append(f"Timeline: {facts['timeline']}.")
+
+    streaming = call_data.get("streaming_summary") or {}
+    return {
+        "call_id": ctx.call_id,
+        "lead_id": ctx.lead_id,
+        "room": ctx.room,
+        "status": "completed" if duration > 0 else "no_answer",
+        "duration_seconds": round(duration),
+        "outcome": outcome,
+        "sentiment": "negative" if opted_out else "neutral",
+        "summary": " ".join(summary_parts),
+        "extracted": extracted,
+        "turns": turns,
+        "consent": bool(consent) if consent is not None else None,
+        "do_not_call": opted_out,
+        "avg_response_ms": streaming.get("avg_e2e_ms"),
+        "interruption_count": streaming.get("interruptions"),
+        "end_reason": status.lower(),
+        "disclosure_played": True,
+        "usage": {"seconds": round(duration)},
+    }

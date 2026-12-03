@@ -32,3 +32,7 @@ Thumbs.db
 
 # Call logs storage
 call_logs/
+
+# Temporary local test outputs/scripts
+test-call.txt
+scripts/_tmp_*.py

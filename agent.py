@@ -46,11 +46,11 @@ from livekit.agents import (
     cli,
     llm as lk_llm,
 )
-from livekit.agents.utils.audio import audio_frames_from_file
 from livekit.plugins import cartesia, openai, silero, soniox  # soniox kept for later
 
 # Internal Phase 1 modules (Normalizer, Policy, Session, Latency)
 from core.session import AgentFacts, ConversationSession
+from core.platform import PlatformClient, PlatformContext, resolve_context
 from pipeline.normalizer import Normalizer, ExtractionResult
 from pipeline.output_normalizer import stream_normalize_for_tts
 from pipeline.policy import PolicySelector, ResponseMode, is_customer_question
@@ -178,8 +178,9 @@ class TeluguRealEstateAgent(Agent):
         agent_session: AgentSession,
         call_logger: Optional[CallLogger] = None,
         extraction_manager: Optional[LLMExtractionManager] = None,
+        instructions_override: Optional[str] = None,
     ) -> None:
-        system_instructions = context_builder.build_system_prompt()
+        system_instructions = instructions_override or context_builder.build_system_prompt()
         super().__init__(instructions=system_instructions)
 
         self._session = session
@@ -817,39 +818,39 @@ class TeluguRealEstateAgent(Agent):
         )
 
 
-def validate_environment() -> None:
-    """Strict Phase 1 startup validation of credentials and configuration."""
-    stt_provider_choice = os.environ.get("STT_PROVIDER", "").strip().lower()
-    if stt_provider_choice and stt_provider_choice not in ("soniox", "whisper"):
-        raise ValueError(f"Invalid STT_PROVIDER='{stt_provider_choice}'. Allowed values are 'soniox' or 'whisper'.")
+def validate_environment(
+    providers: Optional[dict[str, Any]] = None,
+    agent_config: Optional[dict[str, Any]] = None,
+) -> None:
+    """Validate credentials, preferring keys configured in the dashboard."""
+    providers = providers or {}
+    stt_cfg = (agent_config or {}).get("stt") or {}
+    stt_provider_choice = str(
+        stt_cfg.get("provider") or os.environ.get("STT_PROVIDER", "soniox")
+    ).strip().lower()
+    if stt_provider_choice not in ("soniox", "whisper"):
+        raise ValueError(
+            f"Invalid STT_PROVIDER '{stt_provider_choice}'. Allowed values are 'soniox' or 'whisper'."
+        )
 
-    soniox_key = os.environ.get("SONIOX_API_KEY", "").strip()
-    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-    cartesia_key = os.environ.get("CARTESIA_API_KEY", "").strip()
+    soniox_key = providers.get("soniox") or os.environ.get("SONIOX_API_KEY", "").strip()
+    groq_key = providers.get("groq") or os.environ.get("GROQ_API_KEY", "").strip()
+    cartesia_key = providers.get("cartesia") or os.environ.get("CARTESIA_API_KEY", "").strip()
 
     if not cartesia_key:
-        raise ValueError("CARTESIA_API_KEY is required for voice synthesis.")
-
+        raise ValueError("CARTESIA_API_KEY is required. Add it in Settings → Provider keys or .env.")
     if not groq_key:
-        raise ValueError("GROQ_API_KEY is required for the LLM.")
-
+        raise ValueError("GROQ_API_KEY is required. Add it in Settings → Provider keys or .env.")
     if stt_provider_choice == "whisper":
-        if not groq_key:
-            raise ValueError("GROQ_API_KEY is required when STT_PROVIDER=whisper is configured.")
-    else:
-        # Default or explicit 'soniox' requires SONIOX_API_KEY (no silent fallback to Whisper)
-        if not soniox_key:
-            raise ValueError(
-                "SONIOX_API_KEY is required for Soniox STT. "
-                "Configure SONIOX_API_KEY, or explicitly set STT_PROVIDER=whisper to use Whisper fallback."
-            )
+        return
+    if not soniox_key:
+        raise ValueError("SONIOX_API_KEY is required for Soniox STT. Add it in Settings → Provider keys or .env.")
 
 
 async def entrypoint(ctx: JobContext) -> None:
     """
     Main job entrypoint triggered when a call arrives.
     """
-    validate_environment()
     session_id = str(uuid.uuid4())[:8]
 
     # Persist runtime logs (including SDK errors/warnings) with rotation (5 MB x 3)
@@ -873,6 +874,27 @@ async def entrypoint(ctx: JobContext) -> None:
     # 1. Connect to the LiveKit Room
     await ctx.connect()
 
+    # 1b. Load dashboard configuration + lead context (best effort, never blocks the call)
+    platform = PlatformClient.from_env()
+    platform_ctx = resolve_context(
+        getattr(ctx.job, "metadata", None),
+        getattr(ctx.room, "metadata", None),
+        getattr(ctx.room, "name", None),
+    )
+    platform_config: Optional[dict[str, Any]] = None
+    platform_lead: Optional[dict[str, Any]] = None
+    if platform.enabled:
+        platform_config = await platform.get_config()
+        if platform_ctx.lead_id:
+            platform_lead = await platform.get_lead_context(platform_ctx.lead_id, platform_ctx.call_id)
+        log.info(
+            "platform.context_loaded",
+            call_id=platform_ctx.call_id,
+            lead_id=platform_ctx.lead_id,
+            has_config=bool(platform_config),
+            has_lead=bool(platform_lead),
+        )
+
     # 2. Initialize tracking & pipeline state
     session = ConversationSession(session_id=session_id)
     latency = LatencyTracker(session_id=session_id)
@@ -883,71 +905,107 @@ async def entrypoint(ctx: JobContext) -> None:
     policy = PolicySelector()
     context_builder = ContextBuilder()
 
-    # 3. Initialize Provider Plugins (LiveKit 1.x)
-    # STT Provider Selection (Soniox as primary Telugu engine; Whisper when explicitly configured)
-    stt_provider_choice = os.environ.get("STT_PROVIDER", "").strip().lower()
-    soniox_key = os.environ.get("SONIOX_API_KEY", "").strip()
+    # 3. Initialize Provider Plugins from the dashboard configuration
+    # (falls back to .env when the dashboard has no stored key)
+    platform_agent_cfg = (platform_config or {}).get("agent") or {}
+    platform_providers = (platform_config or {}).get("providers") or {}
+    stt_cfg = platform_agent_cfg.get("stt") or {}
+    llm_cfg = platform_agent_cfg.get("llm") or {}
+    tts_cfg = platform_agent_cfg.get("tts") or {}
+    behavior_cfg = platform_agent_cfg.get("behavior") or {}
+
+    validate_environment(platform_providers, platform_agent_cfg)
+
+    groq_key = platform_providers.get("groq") or os.environ.get("GROQ_API_KEY", "").strip()
+    soniox_key = platform_providers.get("soniox") or os.environ.get("SONIOX_API_KEY", "").strip()
+    cartesia_key = platform_providers.get("cartesia") or os.environ.get("CARTESIA_API_KEY", "").strip()
+
+    stt_provider_choice = str(
+        stt_cfg.get("provider") or os.environ.get("STT_PROVIDER", "soniox")
+    ).strip().lower()
+    stt_language = str(stt_cfg.get("language") or "te").split("-")[0]
 
     if stt_provider_choice == "whisper":
-        log.info(
-            "stt.provider_selected",
-            provider="openai_whisper",
-            model="openai/whisper-large-v3",
-            reason="STT_PROVIDER=whisper explicitly requested",
-        )
+        stt_model = str(stt_cfg.get("model") or "whisper-large-v3")
+        log.info("stt.provider_selected", provider="openai_whisper", model=stt_model)
         stt_provider = openai.STT(
-            model="whisper-large-v3",
-            language="te",
-            api_key=os.environ.get("GROQ_API_KEY"),
+            model=stt_model,
+            language=stt_language,
+            api_key=groq_key,
             base_url="https://api.groq.com/openai/v1",
         )
-    elif soniox_key:
+    else:
+        stt_model = str(stt_cfg.get("model") or "stt-rt-v5")
         soniox_base_url = os.environ.get("SONIOX_BASE_URL", "wss://stt-rt.in.soniox.com/transcribe-websocket")
-        log.info("stt.provider_selected", provider="soniox", model="stt-rt-v5", base_url=soniox_base_url)
         soniox_endpoint_ms = max(500, min(3000, int(os.environ.get("SONIOX_ENDPOINT_DELAY_MS", "500"))))
+        log.info("stt.provider_selected", provider="soniox", model=stt_model, language=stt_language)
         stt_provider = soniox.STT(
             api_key=soniox_key,
             base_url=soniox_base_url,
             params=soniox.stt.STTOptions(
-                model="stt-rt-v5",
-                language_hints=["te", "en"],
+                model=stt_model,
+                language_hints=[stt_language, "en"],
                 max_endpoint_delay_ms=soniox_endpoint_ms,
             ),
         )
-    else:
-        raise ValueError("No valid STT provider configured. Set SONIOX_API_KEY or explicit STT_PROVIDER=whisper.")
 
-    # LLM: Groq GPT-OSS 20B via the pinned LiveKit OpenAI-compatible plugin.
-    # Groq prompt caching is automatic; keep the stable system prompt unchanged.
+    # LLM: Groq (OpenAI-compatible). The dashboard can change model, temperature
+    # and max tokens; prompt caching is automatic for supported models.
+    llm_model = str(llm_cfg.get("model") or os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"))
     llm_kwargs: dict[str, Any] = {
-        "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
-        "api_key": os.environ.get("GROQ_API_KEY"),
+        "model": llm_model,
+        "api_key": groq_key,
         "base_url": "https://api.groq.com/openai/v1",
-        "temperature": float(os.environ.get("GROQ_TEMPERATURE", "0.6")),
-        "max_completion_tokens": int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "512")),
+        "temperature": float(llm_cfg.get("temperature", os.environ.get("GROQ_TEMPERATURE", "0.6"))),
+        "max_completion_tokens": int(llm_cfg.get("max_tokens", os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "512"))),
     }
     reasoning_effort = os.environ.get("GROQ_REASONING_EFFORT", "low").strip()
-    if reasoning_effort:
+    if reasoning_effort and "gpt-oss" in llm_model:
         llm_kwargs["reasoning_effort"] = reasoning_effort
     llm_provider = openai.LLM(**llm_kwargs)
+    log.info(
+        "llm.provider_selected",
+        provider="groq",
+        model=llm_model,
+        temperature=llm_kwargs["temperature"],
+        max_tokens=llm_kwargs["max_completion_tokens"],
+    )
 
-    # TTS: Cartesia Sonic 3.5 Telugu voice
+    # TTS: Cartesia. The dashboard stores the voice id; a display name falls
+    # back to CARTESIA_VOICE_ID from the environment.
+    voice = str(tts_cfg.get("voice") or "").strip()
+    if not (len(voice) == 36 and voice.count("-") == 4):
+        voice = os.environ.get("CARTESIA_VOICE_ID", "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d")
+    tts_speed = tts_cfg.get("speed")
     tts_provider = cartesia.TTS(
-        api_key=os.environ.get("CARTESIA_API_KEY"),
-        model="sonic-3.5",
-        voice=os.environ.get("CARTESIA_VOICE_ID", "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d"),
-        language="te",
+        api_key=cartesia_key,
+        model=os.environ.get("CARTESIA_MODEL", "sonic-3.5"),
+        voice=voice,
+        language=stt_language,
+        speed=float(tts_speed) if tts_speed not in (None, "") else None,
         word_timestamps=False,
     )
+    log.info("tts.provider_selected", provider="cartesia", voice=voice)
 
     # VAD: Silero Voice Activity Detector
     vad_provider = silero.VAD.load()
 
-    # 4. Create LiveKit 1.x AgentSession with balanced endpointing, barge-in, & preemptive generation
-    min_endpointing = float(os.environ.get("MIN_ENDPOINTING_DELAY", "0.35"))
-    max_endpointing = float(os.environ.get("MAX_ENDPOINTING_DELAY", "0.6"))
+    # 4. Create LiveKit 1.x AgentSession with dashboard behavior settings
+    sensitivity = str(behavior_cfg.get("turn_sensitivity") or "medium").lower()
+    endpoint_map = {"low": (0.6, 0.9), "medium": (0.35, 0.6), "high": (0.2, 0.4)}
+    default_min, default_max = endpoint_map.get(sensitivity, (0.35, 0.6))
+    min_endpointing = float(os.environ.get("MIN_ENDPOINTING_DELAY") or default_min)
+    max_endpointing = float(os.environ.get("MAX_ENDPOINTING_DELAY") or default_max)
     min_interruption_duration = float(os.environ.get("MIN_INTERRUPTION_DURATION", "0.7"))
     min_interruption_words = int(os.environ.get("MIN_INTERRUPTION_WORDS", "2"))
+    allow_interruptions = bool(behavior_cfg.get("interruption_allowed", True))
+    max_call_seconds = int(platform_agent_cfg.get("max_call_seconds") or 600)
+    log.info(
+        "behavior.applied",
+        sensitivity=sensitivity,
+        allow_interruptions=allow_interruptions,
+        max_call_seconds=max_call_seconds,
+    )
     preemptive_enabled = os.environ.get("PREEMPTIVE_GENERATION", "true").lower() in ("true", "1", "yes")
     preemptive_tts_enabled = os.environ.get("PREEMPTIVE_TTS", "false").lower() in ("true", "1", "yes")
     preemptive_opts = PreemptiveGenerationOptions(
@@ -961,7 +1019,7 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=llm_provider,
         tts=tts_provider,
         vad=vad_provider,
-        allow_interruptions=True,
+        allow_interruptions=allow_interruptions,
         min_interruption_duration=min_interruption_duration,
         min_interruption_words=min_interruption_words,
         min_endpointing_delay=min_endpointing,
@@ -979,6 +1037,7 @@ async def entrypoint(ctx: JobContext) -> None:
         session_id=session_id,
         agent_session=session_voice,
         call_logger=call_logger,
+        instructions_override=((platform_config or {}).get("agent") or {}).get("system_prompt"),
     )
 
     # 5b. Async LLM fact extraction. Disabled automatically if the key is
@@ -1015,6 +1074,10 @@ async def entrypoint(ctx: JobContext) -> None:
             log.warning("llm_extraction.disabled", error=str(exc))
     else:
         log.info("llm_extraction.disabled_by_env")
+
+    # 5c. Tell the dashboard the call has started (call row appears live)
+    if platform.enabled:
+        await platform.call_started(platform_ctx, lead=platform_lead)
 
     # 4b. Wire Phase 1 documented LiveKit session events (Transcript, Latency, & State)
     @session_voice.on("user_input_transcribed")
@@ -1322,6 +1385,25 @@ async def entrypoint(ctx: JobContext) -> None:
         except Exception as e:
             log.warning("call_logger.save_error", error=str(e))
 
+    platform_end_sent = False
+
+    async def _post_platform_end(status: str = "COMPLETED") -> None:
+        """Send the final transcript + facts to the dashboard exactly once."""
+        nonlocal platform_end_sent
+        if platform_end_sent or not platform.enabled:
+            return
+        platform_end_sent = True
+        try:
+            call_data = call_logger._build_call_data(
+                session,
+                latency,
+                agent_history=getattr(session_voice, "history", None),
+            )
+            await platform.call_ended(platform_ctx, call_data, status=status)
+            log.info("platform.call_ended_sent", call_id=platform_ctx.call_id)
+        except Exception as exc:
+            log.warning("platform.call_ended_failed", error=str(exc))
+
     @session_voice.on("error")
     def on_session_error(ev):
         err = getattr(ev, "error", ev)
@@ -1337,29 +1419,55 @@ async def entrypoint(ctx: JobContext) -> None:
     def on_session_close(ev=None):
         log.info("agent.session_close_event", ev=str(ev))
         _save_call_record(status="COMPLETED")
+        asyncio.create_task(_post_platform_end("COMPLETED"))
         stop_event.set()
 
     @ctx.room.on("disconnected")
     def on_disconnected():
         log.info("agent.room_disconnected")
         _save_call_record(status="DISCONNECTED")
+        asyncio.create_task(_post_platform_end("DISCONNECTED"))
         stop_event.set()
+
+    async def _close_after_caller_left() -> None:
+        """The caller hung up: end the session so call.ended is posted immediately."""
+        await asyncio.sleep(1.5)
+        try:
+            await session_voice.aclose()
+        except Exception as exc:
+            log.warning("agent.session_aclose_failed", error=str(exc))
+        stop_event.set()
+
+    async def _enforce_max_call() -> None:
+        """Hang up automatically at the configured maximum call length."""
+        await asyncio.sleep(max_call_seconds)
+        log.info("agent.max_call_reached", seconds=max_call_seconds)
+        try:
+            await session_voice.aclose()
+        except Exception as exc:
+            log.warning("agent.session_aclose_failed", error=str(exc))
+        stop_event.set()
+
+    asyncio.create_task(_enforce_max_call())
+
+    @ctx.room.on("participant_disconnected")
+    def on_participant_disconnected(participant):
+        identity = getattr(participant, "identity", "") or ""
+        # Ignore the agent's own participant and any other bot participants.
+        if identity.startswith("agent-"):
+            return
+        log.info("agent.caller_left", identity=identity)
+        asyncio.create_task(_close_after_caller_left())
 
     # 6. Start the session in the LiveKit room
     await session_voice.start(agent, room=ctx.room)
     log.info("agent.pipeline_started", session_id=session_id)
 
-    # 7. Greet the user in Telugu using pre-recorded WAV when available (0ms TTS wait)
-    greeting_wav_path = os.environ.get("GREETING_WAV_PATH", "assets/greeting.wav").strip()
-    if greeting_wav_path and os.path.isfile(greeting_wav_path):
-        log.info("agent.greeting_start", mode="wav", path=greeting_wav_path)
-        greeting_handle = session_voice.say(
-            GREETING_TEXT,
-            audio=audio_frames_from_file(greeting_wav_path, sample_rate=48000, num_channels=1),
-        )
-    else:
-        log.info("agent.greeting_start", mode="tts")
-        greeting_handle = session_voice.say(GREETING_TEXT)
+    # 7. Greet the user in Telugu using the dashboard's first message (TTS).
+    # The pre-recorded WAV greeting is intentionally disabled.
+    greeting_text = platform_agent_cfg.get("first_message") or GREETING_TEXT
+    log.info("agent.greeting_start", mode="tts")
+    greeting_handle = session_voice.say(greeting_text)
     # SpeechHandle.wait_for_playout() provides a clean coroutine for asyncio.create_task
     if hasattr(greeting_handle, "wait_for_playout"):
         playout_coro = greeting_handle.wait_for_playout()
@@ -1385,6 +1493,8 @@ async def entrypoint(ctx: JobContext) -> None:
         summary = latency.session_summary()
         log.info("agent.session_ended", session_id=session_id, latency_summary=summary)
         _save_call_record(status="COMPLETED")
+        await _post_platform_end("COMPLETED")
+        await platform.aclose()
 
 
 if __name__ == "__main__":
