@@ -1498,6 +1498,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
 
 if __name__ == "__main__":
-    cli.run_app(
-        WorkerOptions(entrypoint_fnc=entrypoint)
-    )
+    worker_kwargs: dict[str, Any] = {"entrypoint_fnc": entrypoint}
+    if os.environ.get("PORT"):
+        worker_kwargs["port"] = int(os.environ["PORT"])
+    if os.environ.get("RENDER") or os.environ.get("LIVEKIT_IDLE_PROCESSES"):
+        worker_kwargs["num_idle_processes"] = int(os.environ.get("LIVEKIT_IDLE_PROCESSES", "1"))
+    cli.run_app(WorkerOptions(**worker_kwargs))

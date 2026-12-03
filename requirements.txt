@@ -1,31 +1,28 @@
 # ============================================================
-# Telugu Voice Agent — Phase 1 Pinned Dependencies
-# MANDATORY: Do NOT upgrade any package without re-verifying
-# all event names, callback signatures, and streaming APIs.
+# Telugu Voice Agent — Pinned Dependencies (LiveKit Agents 1.8.10)
 # ============================================================
 
 # LiveKit Agents framework (Python SDK)
-livekit-agents==0.12.16
-livekit==0.17.5
-livekit-plugins-soniox==0.12.5
-livekit-plugins-cartesia==0.12.5
-livekit-plugins-openai==0.12.5    # used for Groq via openai-compatible endpoint
+livekit-agents==1.8.10
+livekit==1.1.21
+livekit-api==1.2.2
+livekit-plugins-soniox==1.8.10
+livekit-plugins-cartesia==1.8.10
+livekit-plugins-openai==1.8.10    # used for Groq via openai-compatible endpoint
+livekit-plugins-silero==1.8.10
 
-# Soniox STT (also pulled transitively via livekit-plugins-soniox)
-soniox==2.1.0
-
-# Groq LLM (streaming, openai-compatible)
-groq==0.11.0
-
-# Cartesia TTS (streaming)
-cartesia==1.4.1
+# Provider SDKs
+soniox==2.10.0
+groq==1.7.0
+cartesia==4.2.0
+openai==3.42.0
 
 # Utility
-python-dotenv==1.0.1
-structlog==24.4.0
+python-dotenv==1.2.4
+structlog==26.1.0
 httpx==0.28.1
 tzdata==2025.2
 
 # Testing
-pytest==8.3.2
-pytest-asyncio==0.23.8
+pytest==9.2.0
+pytest-asyncio==1.4.1
