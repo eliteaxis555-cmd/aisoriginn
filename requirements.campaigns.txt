@@ -1,0 +1,6 @@
+# Campaign worker only — no LiveKit/agent dependencies.
+# Used by the Render native Python worker.
+httpx==0.28.1
+python-dotenv==1.2.4
+structlog==26.1.0
+tzdata==2025.2

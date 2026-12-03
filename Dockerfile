@@ -39,7 +39,7 @@ RUN python -m pip install --upgrade pip \
 COPY . .
 
 # Pre-download model files (Silero VAD etc.) so the first call is fast.
-RUN python agent.py download-files
+RUN python -m livekit.agents download-files
 
 # LiveKit production command ("dev" is only for local hot reload).
 CMD ["python", "agent.py", "start"]

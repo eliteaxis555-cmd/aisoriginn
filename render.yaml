@@ -1,0 +1,108 @@
+# Render Blueprint for Vaani.
+#
+# Deploy: Render Dashboard → New → Blueprint → connect this repo.
+# Fill the "sync: false" secrets when prompted, then Apply.
+#
+# Three services:
+#   1. vaani-dashboard        — Next.js web service
+#   2. vaani-voice-agent      — Docker background worker (LiveKit agent)
+#   3. vaani-campaign-worker  — Python background worker (campaign engine)
+#
+# Background workers need a paid instance type on Render (Starter or higher).
+
+services:
+  # ------------------------------------------------------------------
+  # Dashboard (Next.js)
+  # ------------------------------------------------------------------
+  - type: web
+    name: vaani-dashboard
+    runtime: node
+    plan: starter
+    rootDir: dashboard
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /login
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        sync: false
+      - key: NEXT_PUBLIC_SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: SECRETS_ENCRYPTION_KEY
+        sync: false
+      - key: NEXT_PUBLIC_APP_NAME
+        value: Vaani
+      - key: CAMPAIGN_DIAL_MODE
+        value: dry_run
+
+  # ------------------------------------------------------------------
+  # Voice agent (LiveKit worker) — Docker because it needs PortAudio
+  # ------------------------------------------------------------------
+  - type: worker
+    name: vaani-voice-agent
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    envVars:
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: PLATFORM_ENABLED
+        value: "true"
+      - key: PLATFORM_BASE_URL
+        fromService:
+          type: web
+          name: vaani-dashboard
+          property: host
+      - key: PLATFORM_AGENT_ID
+        sync: false
+      - key: PLATFORM_AGENT_SECRET
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: SONIOX_API_KEY
+        sync: false
+      - key: CARTESIA_API_KEY
+        sync: false
+      - key: CARTESIA_VOICE_ID
+        sync: false
+
+  # ------------------------------------------------------------------
+  # Campaign worker (no LiveKit deps) — native Python worker
+  # ------------------------------------------------------------------
+  - type: worker
+    name: vaani-campaign-worker
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.campaigns.txt
+    startCommand: python -m campaigns.worker
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: CAMPAIGN_SUPABASE_URL
+        sync: false
+      - key: CAMPAIGN_SUPABASE_SERVICE_KEY
+        sync: false
+      - key: CAMPAIGN_DIAL_MODE
+        value: dry_run
+      - key: CAMPAIGN_ORG_CONCURRENCY
+        value: "5"
+      - key: CAMPAIGN_RATE_LIMIT_PER_SECOND
+        value: "1"
+      - key: CAMPAIGN_POLL_SECONDS
+        value: "2"
+      - key: CAMPAIGN_CLAIM_TIMEOUT_SECONDS
+        value: "900"

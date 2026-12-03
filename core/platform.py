@@ -86,6 +86,9 @@ class PlatformClient:
     def from_env(cls) -> "PlatformClient":
         enabled = os.environ.get("PLATFORM_ENABLED", "").strip().lower() in _TRUE
         base_url = os.environ.get("PLATFORM_BASE_URL", "").strip()
+        if base_url and not base_url.startswith(("http://", "https://")):
+            # Render's fromService host is a bare hostname; add the scheme.
+            base_url = f"https://{base_url}"
         agent_id = os.environ.get("PLATFORM_AGENT_ID", "").strip()
         secret = os.environ.get("PLATFORM_AGENT_SECRET", "").strip()
         if not (enabled and base_url and agent_id and secret):

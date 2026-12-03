@@ -1,5 +1,8 @@
 # Deploying the voice agent
 
+> Deploying on Render? Use **`RENDER_DEPLOY.md`** — it covers the dashboard web
+> service, the voice agent worker, and the campaign worker together.
+
 The agent is a **long-running LiveKit worker**, not a web server. It registers
 with LiveKit over outbound WebSocket and waits for calls. It does not need an
 open inbound port.
@@ -35,7 +38,7 @@ The image:
 - uses `python:3.11-slim`,
 - installs PortAudio / libsndfile / FFmpeg (needed by `sounddevice` and `av`),
 - installs `requirements.lock.txt`,
-- pre-downloads Silero VAD with `python agent.py download-files`,
+- pre-downloads Silero VAD with `python -m livekit.agents download-files`,
 - starts with `python agent.py start` (not `dev`).
 
 ## Option B — bare server (systemd / supervisor)
@@ -45,7 +48,7 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.lock.txt
-python agent.py download-files
+python -m livekit.agents download-files
 python agent.py start
 ```
 
