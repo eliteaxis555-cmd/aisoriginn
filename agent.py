@@ -469,6 +469,7 @@ class TeluguRealEstateAgent(Agent):
 
     def _inject_fresh_context(self, chat_ctx: lk_llm.ChatContext) -> None:
         """Replace the dynamic-context message with the current facts + partial speculation."""
+        speculation: Optional[dict[str, Any]] = None
         if self._session.custom_mode:
             facts = dict(self._session.custom_facts)
             missing = self._session.missing_custom_fields()
@@ -822,8 +823,11 @@ class TeluguRealEstateAgent(Agent):
             raise StopResponse()
 
         # 5. Handle Direct Response (qualification question)
-        # When ALWAYS_USE_LLM is enabled (default in .env), every turn is generated dynamically by Groq LLM!
-        always_use_llm = os.environ.get("ALWAYS_USE_LLM", "true").lower() in ("true", "1", "yes")
+        # Fixed qualification questions are spoken directly (fast path). The LLM
+        # is only used when the caller asks something off-script, so a normal
+        # turn never waits for a Groq round-trip. Set ALWAYS_USE_LLM=true to
+        # force every turn through the model.
+        always_use_llm = os.environ.get("ALWAYS_USE_LLM", "false").lower() in ("true", "1", "yes")
         is_testing = "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST") is not None
         if is_testing and os.environ.get("FORCE_LLM_TEST", "").lower() not in ("true", "1", "yes"):
             always_use_llm = False
@@ -1138,7 +1142,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # 4. Create LiveKit 1.x AgentSession with dashboard behavior settings
     sensitivity = str(behavior_cfg.get("turn_sensitivity") or "medium").lower()
-    endpoint_map = {"low": (0.6, 0.9), "medium": (0.35, 0.6), "high": (0.2, 0.4)}
+    endpoint_map = {"low": (0.6, 0.9), "medium": (0.3, 0.5), "high": (0.2, 0.35)}
     default_min, default_max = endpoint_map.get(sensitivity, (0.35, 0.6))
     min_endpointing = float(os.environ.get("MIN_ENDPOINTING_DELAY") or default_min)
     max_endpointing = float(os.environ.get("MAX_ENDPOINTING_DELAY") or default_max)

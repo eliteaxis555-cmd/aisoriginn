@@ -100,7 +100,7 @@ _CONFIRM_HANDOFF = (
 
 # Markers that mean the caller is asking US something, not answering.
 _QUESTION_MARKERS = (
-    "ఏమిటి", "ఏది", "ఎక్కడ", "ఎలా", "ఎందుకు", "ఉన్నాయా", "చెప్పండి",
+    "ఏమిటి", "ఏది", "ఎక్కడ", "ఎలా", "ఎందుకు", "ఉన్నాయా",
     "what", "which", "where", "how", "why", "who", "tell me", "explain",
     "is there", "are there", "do you", "could you", "would you", "have you",
 )

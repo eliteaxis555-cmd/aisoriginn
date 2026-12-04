@@ -42,6 +42,35 @@ def test_custom_fields_drive_the_policy_and_context():
     assert "Next missing field to collect" in context
 
 
+def test_configured_question_is_spoken_without_the_llm():
+    fields = [
+        QualificationField("class_grade", "Class / Grade", question="మీ పిల్లలు ఏ క్లాస్‌లో చేరాలనుకుంటున్నారు?"),
+        QualificationField("syllabus", "Preferred syllabus", question="మీకు ఏ సిలబస్ కావాలి?"),
+    ]
+    session = ConversationSession("test-direct", fields=fields)
+    session.commit_turn("సరే చెప్పండి", "సరే చెప్పండి", 0, 1000)
+
+    decision = PolicySelector().select(session, ExtractionResult(source="regex"))
+
+    assert decision.mode == ResponseMode.PYTHON_DIRECT
+    assert decision.direct_text == fields[0].question
+
+
+def test_off_script_customer_question_still_uses_the_llm():
+    fields = [QualificationField("class_grade", "Class / Grade", question="ఏ క్లాస్?")]
+    session = ConversationSession("test-question", fields=fields)
+    session.commit_turn(
+        "మీ స్కూల్ ఫీజు ఎంత?",
+        "మీ స్కూల్ ఫీజు ఎంత?",
+        0,
+        1000,
+    )
+
+    decision = PolicySelector().select(session, ExtractionResult(source="regex"))
+
+    assert decision.mode == ResponseMode.LLM_GENERATE
+
+
 def test_custom_extraction_payload_is_validated():
     payload = {
         "class_grade": "5th",

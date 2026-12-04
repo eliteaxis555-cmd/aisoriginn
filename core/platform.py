@@ -14,6 +14,7 @@ Set PLATFORM_ENABLED=false (or omit the env vars) to disable it entirely.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import dataclass
@@ -118,13 +119,19 @@ class PlatformClient:
         requested = (agent_id or "").strip()
         if requested and requested != self.agent_id:
             params["agent_id"] = requested
-        try:
-            response = await self._client.get("/api/agent/v1/config", params=params)
-            response.raise_for_status()
-            return response.json()
-        except Exception as exc:
-            log.warning("platform.config_failed", error=str(exc))
-            return None
+        # The agent's whole personality lives in this response. Falling back to
+        # .env defaults silently makes a test call sound like the wrong agent,
+        # so retry once (a cold Next.js route can take longer than the timeout).
+        for attempt in (1, 2):
+            try:
+                response = await self._client.get("/api/agent/v1/config", params=params)
+                response.raise_for_status()
+                return response.json()
+            except Exception as exc:
+                if attempt == 2:
+                    log.warning("platform.config_failed", error=str(exc))
+                    return None
+                await asyncio.sleep(0.5)
 
     async def get_lead_context(
         self, lead_id: str, call_id: Optional[str] = None
