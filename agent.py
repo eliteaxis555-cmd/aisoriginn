@@ -38,10 +38,12 @@ load_dotenv()
 
 import livekit.agents as agents
 from livekit.agents import (
+    APIConnectOptions,
     Agent,
     AgentSession,
     JobContext,
     PreemptiveGenerationOptions,
+    SessionConnectOptions,
     StopResponse,
     WorkerOptions,
     cli,
@@ -1180,6 +1182,20 @@ async def entrypoint(ctx: JobContext) -> None:
         max_speech_duration=10.0,
         max_retries=3,
     )
+    # A preemptive call can be rejected by Groq (gpt-oss sometimes emits a tool
+    # call even with tool_choice="none"). LiveKit's default 3 retries turn that
+    # into a 6-7s stall. Cap it so a bad preemptive call falls back to the
+    # normal call quickly instead of blocking the turn.
+    llm_conn_options = APIConnectOptions(
+        max_retry=int(os.environ.get("LLM_MAX_RETRIES", "1")),
+        retry_interval=float(os.environ.get("LLM_RETRY_INTERVAL", "0.3")),
+        timeout=float(os.environ.get("LLM_TIMEOUT_SECONDS", "8.0")),
+    )
+    log.info(
+        "llm.retry_policy",
+        max_retry=llm_conn_options.max_retry,
+        retry_interval=llm_conn_options.retry_interval,
+    )
     session_voice = AgentSession(
         stt=stt_provider,
         llm=llm_provider,
@@ -1192,6 +1208,7 @@ async def entrypoint(ctx: JobContext) -> None:
         max_endpointing_delay=max_endpointing,
         user_away_timeout=silence_timeout,
         preemptive_generation=preemptive_opts,
+        conn_options=SessionConnectOptions(llm_conn_options=llm_conn_options),
     )
 
     # 5. Create Telugu Agent instance
@@ -1231,6 +1248,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 grace_ms=_env_int("LLM_EXTRACTION_GRACE_MS", 0),
                 timeout_ms=_env_int("LLM_EXTRACTION_TIMEOUT_MS", 2500),
                 max_inflight=_env_int("LLM_EXTRACTION_MAX_INFLIGHT", 2),
+                start_delay_ms=_env_int("LLM_EXTRACTION_START_DELAY_MS", 800),
                 on_done=agent._merge_llm_extraction,
             )
             log.info(

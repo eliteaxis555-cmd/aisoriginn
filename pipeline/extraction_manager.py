@@ -75,6 +75,7 @@ class LLMExtractionManager:
         grace_ms: int = 0,
         timeout_ms: int = 1500,
         max_inflight: int = 2,
+        start_delay_ms: int = 0,
         on_done: Optional[Callable[[ExtractionOutcome], None]] = None,
     ) -> None:
         self._extractor = extractor
@@ -82,6 +83,10 @@ class LLMExtractionManager:
         self.grace_ms = max(0, int(grace_ms))
         self.timeout_ms = max(100, int(timeout_ms))
         self.max_inflight = max(1, int(max_inflight))
+        # Give the response LLM the first shot at Groq. On the free tier a
+        # background extraction call started at the same instant competes for
+        # the same rate limit and pushes the reply's TTFT up.
+        self.start_delay_s = max(0.0, int(start_delay_ms) / 1000.0)
         self._on_done = on_done
         self._tasks: dict[int, asyncio.Task[Optional[ExtractionOutcome]]] = {}
         self._outcomes: dict[int, ExtractionOutcome] = {}
@@ -131,6 +136,8 @@ class LLMExtractionManager:
         last_question: str,
     ) -> Optional[ExtractionOutcome]:
         try:
+            if self.start_delay_s > 0:
+                await asyncio.sleep(self.start_delay_s)
             result, diagnostics = await asyncio.wait_for(
                 self._extractor.extract(
                     utterance=utterance,
