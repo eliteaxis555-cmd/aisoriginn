@@ -52,6 +52,7 @@ export function TestCallDialog({
   const [meetUrl, setMeetUrl] = React.useState("");
   const [audioBlocked, setAudioBlocked] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
+  const [forceRelay, setForceRelay] = React.useState(false);
 
   const roomRef = React.useRef<Room | null>(null);
   const audioRef = React.useRef<HTMLDivElement | null>(null);
@@ -78,6 +79,7 @@ export function TestCallDialog({
       setAgentPresent(false);
       setMuted(false);
       setAudioBlocked(false);
+      setForceRelay(false);
       return;
     }
 
@@ -161,10 +163,15 @@ export function TestCallDialog({
         roomRef.current = room;
         console.log("[test-call] connecting", payload.url);
 
+        const firstOptions: { rtcConfig?: RTCConfiguration } | undefined = forceRelay
+          ? { rtcConfig: { iceTransportPolicy: "relay" } }
+          : undefined;
+
         try {
-          await connectWithTimeout(room, payload.url, payload.token);
+          await connectWithTimeout(room, payload.url, payload.token, firstOptions);
         } catch (firstError) {
           if (cancelled) return;
+          if (forceRelay) throw firstError;
           // Some networks block direct UDP/ICE. LiveKit Cloud also exposes
           // TURN; forcing relay is slower but usually connects.
           console.warn("[test-call] direct connection failed, retrying via TURN relay", firstError);
@@ -218,7 +225,7 @@ export function TestCallDialog({
       cancelled = true;
       void cleanup();
     };
-  }, [open, agentId, leadId, cleanup, attempt]);
+  }, [open, agentId, leadId, cleanup, attempt, forceRelay]);
 
   // Timer + agent presence
   React.useEffect(() => {
@@ -356,7 +363,10 @@ export function TestCallDialog({
             <Button
               variant="outline"
               className="flex-1"
-              onClick={() => setAttempt((value) => value + 1)}
+              onClick={() => {
+                setForceRelay(true);
+                setAttempt((value) => value + 1);
+              }}
             >
               <RotateCcw /> Retry
             </Button>
