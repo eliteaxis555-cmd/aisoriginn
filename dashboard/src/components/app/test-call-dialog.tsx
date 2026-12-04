@@ -9,9 +9,10 @@ import {
   MicOff,
   PhoneOff,
   Radio,
+  RotateCcw,
   TriangleAlert,
 } from "lucide-react";
-import { Room, RoomEvent, Track } from "livekit-client";
+import { Room, RoomEvent, Track, type RoomOptions } from "livekit-client";
 
 import { cn } from "@/lib/utils";
 import { formatClock } from "@/lib/format";
@@ -50,6 +51,7 @@ export function TestCallDialog({
   const [roomName, setRoomName] = React.useState("");
   const [meetUrl, setMeetUrl] = React.useState("");
   const [audioBlocked, setAudioBlocked] = React.useState(false);
+  const [attempt, setAttempt] = React.useState(0);
 
   const roomRef = React.useRef<Room | null>(null);
   const audioRef = React.useRef<HTMLDivElement | null>(null);
@@ -81,6 +83,55 @@ export function TestCallDialog({
 
     let cancelled = false;
 
+    const makeRoom = (options?: RoomOptions) => {
+      const room = new Room({ adaptiveStream: true, dynacast: true, ...options });
+      room.on(RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === Track.Kind.Audio && audioRef.current) {
+          const element = track.attach();
+          element.autoplay = true;
+          audioRef.current.appendChild(element);
+          void element.play().catch(() => setAudioBlocked(true));
+        }
+      });
+      room.on(RoomEvent.TrackUnsubscribed, (track) => {
+        track.detach().forEach((element) => element.remove());
+      });
+      room.on(RoomEvent.ParticipantConnected, () => {
+        if (roomRef.current === room) setAgentPresent(true);
+      });
+      room.on(RoomEvent.ParticipantDisconnected, () => {
+        if (roomRef.current === room) setAgentPresent(false);
+      });
+      room.on(RoomEvent.Disconnected, () => {
+        if (roomRef.current === room) {
+          setStatus((value) => (value === "ended" ? value : "ended"));
+        }
+      });
+      return room;
+    };
+
+    const connectWithTimeout = async (
+      room: Room,
+      url: string,
+      token: string,
+      options?: { rtcConfig?: RTCConfiguration },
+    ) => {
+      await Promise.race([
+        room.connect(url, token, options),
+        new Promise((_, reject) =>
+          window.setTimeout(
+            () =>
+              reject(
+                new Error(
+                  "Timed out connecting to LiveKit after 30s. Check your network and try again.",
+                ),
+              ),
+            30000,
+          ),
+        ),
+      ]);
+    };
+
     const start = async () => {
       setStatus("connecting");
       setError("");
@@ -104,36 +155,28 @@ export function TestCallDialog({
 
         setRoomName(payload.room ?? "");
         setMeetUrl(payload.meetUrl ?? "");
-
         console.log("[test-call] room created", payload.room);
-        const room = new Room({ adaptiveStream: true, dynacast: true });
+
+        let room = makeRoom();
         roomRef.current = room;
-
-        room.on(RoomEvent.TrackSubscribed, (track) => {
-          if (track.kind === Track.Kind.Audio && audioRef.current) {
-            const element = track.attach();
-            element.autoplay = true;
-            audioRef.current.appendChild(element);
-            void element.play().catch(() => setAudioBlocked(true));
-          }
-        });
-        room.on(RoomEvent.TrackUnsubscribed, (track) => {
-          track.detach().forEach((element) => element.remove());
-        });
-        room.on(RoomEvent.ParticipantConnected, () => setAgentPresent(true));
-        room.on(RoomEvent.ParticipantDisconnected, () => setAgentPresent(false));
-        room.on(RoomEvent.Disconnected, () => setStatus((value) => (value === "ended" ? value : "ended")));
-
         console.log("[test-call] connecting", payload.url);
-        await Promise.race([
-          room.connect(payload.url, payload.token),
-          new Promise((_, reject) =>
-            window.setTimeout(
-              () => reject(new Error("Timed out connecting to LiveKit after 30s. Check your network and try again.")),
-              30000,
-            ),
-          ),
-        ]);
+
+        try {
+          await connectWithTimeout(room, payload.url, payload.token);
+        } catch (firstError) {
+          if (cancelled) return;
+          // Some networks block direct UDP/ICE. LiveKit Cloud also exposes
+          // TURN; forcing relay is slower but usually connects.
+          console.warn("[test-call] direct connection failed, retrying via TURN relay", firstError);
+          roomRef.current = null;
+          await room.disconnect().catch(() => undefined);
+          room = makeRoom();
+          roomRef.current = room;
+          await connectWithTimeout(room, payload.url, payload.token, {
+            rtcConfig: { iceTransportPolicy: "relay" },
+          });
+        }
+
         if (cancelled) {
           await room.disconnect();
           return;
@@ -158,12 +201,13 @@ export function TestCallDialog({
         });
       } catch (cause) {
         if (cancelled) return;
-        const message = cause instanceof Error ? cause.message : "Could not start the call.";
-        setError(
-          message.includes("Permission") || message.includes("NotAllowed")
+        const raw = cause instanceof Error ? cause.message : "Could not start the call.";
+        const message = raw.toLowerCase().includes("cancelled")
+          ? "LiveKit cancelled the connection. This is usually a firewall/VPN issue. Click Retry, or open the room in a new tab."
+          : raw.includes("Permission") || raw.includes("NotAllowed")
             ? "Microphone permission was blocked. Allow the microphone in Chrome and try again."
-            : message,
-        );
+            : raw;
+        setError(message);
         setStatus("error");
       }
     };
@@ -174,7 +218,7 @@ export function TestCallDialog({
       cancelled = true;
       void cleanup();
     };
-  }, [open, agentId, leadId, cleanup]);
+  }, [open, agentId, leadId, cleanup, attempt]);
 
   // Timer + agent presence
   React.useEffect(() => {
@@ -308,14 +352,24 @@ export function TestCallDialog({
         <div ref={audioRef} className="hidden" aria-hidden />
 
         <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            className="flex-1"
-            onClick={toggleMute}
-            disabled={status === "error" || status === "connecting"}
-          >
-            {muted ? <MicOff /> : <Mic />} {muted ? "Unmute" : "Mute"}
-          </Button>
+          {status === "error" ? (
+            <Button
+              variant="outline"
+              className="flex-1"
+              onClick={() => setAttempt((value) => value + 1)}
+            >
+              <RotateCcw /> Retry
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              className="flex-1"
+              onClick={toggleMute}
+              disabled={status === "connecting"}
+            >
+              {muted ? <MicOff /> : <Mic />} {muted ? "Unmute" : "Mute"}
+            </Button>
+          )}
           <Button variant="destructive" className="flex-1" onClick={endCall}>
             <PhoneOff /> End call
           </Button>
