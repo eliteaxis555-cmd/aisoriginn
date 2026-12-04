@@ -42,7 +42,6 @@ from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
-    NOT_GIVEN,
     PreemptiveGenerationOptions,
     SessionConnectOptions,
     StopResponse,
@@ -483,12 +482,12 @@ class TeluguRealEstateAgent(Agent):
         except Exception as exc:
             log.warning("pipeline.context_injection_failed", error=str(exc))
         # gpt-oss occasionally emits a tool-call token even though this agent
-        # defines zero tools. LiveKit's preemptive call passes tool_choice=None,
-        # which the OpenAI-compatible API serializes as "none"; Groq then
-        # rejects the whole response ("Tool choice is none, but model called a
-        # tool") and LiveKit retries. Omitting tool_choice avoids that rejection.
-        if getattr(model_settings, "tool_choice", "unset") is None:
-            model_settings = replace(model_settings, tool_choice=NOT_GIVEN)
+        # defines zero tools. Groq rejects that when tool_choice is "none"
+        # ("Tool choice is none, but model called a tool") and LiveKit retries.
+        # With zero tools, explicitly allow tool calls ("auto"): LiveKit then
+        # ignores an unknown call instead of failing the whole turn.
+        if not tools:
+            model_settings = replace(model_settings, tool_choice="auto")
         log.info(
             "llm.request",
             tool_count=len(tools),
