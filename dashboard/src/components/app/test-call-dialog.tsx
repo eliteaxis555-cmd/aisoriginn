@@ -272,7 +272,7 @@ export function TestCallDialog({
           </div>
 
           <p className="text-center text-[11.5px] text-muted-foreground">
-            {status === "connecting" && "Creating a LiveKit room and joining…"}
+            {status === "connecting" && "Creating a LiveKit room and joining… the first connection can take 10–20s on some networks."}
             {status === "waiting" && "You are in the room. The agent joins in a few seconds."}
             {status === "live" && "Speak in Telugu or English. The agent is listening."}
             {status === "ended" && "Call ended."}
