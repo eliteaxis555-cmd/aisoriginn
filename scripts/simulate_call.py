@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import audioop
 import json
 import os
 import sys
 import time
+import wave
 
 import httpx
 from dotenv import load_dotenv
@@ -50,6 +52,22 @@ PRIYAS_TURNS = [
     "వచ్చే నెలలో చూడాలనుకుంటున్నాను.",
     "అవును, కాల్ చేయవచ్చు.",
 ]
+
+
+def load_wav_pcm(path: str) -> bytes:
+    """Read a WAV file and return 48 kHz s16le mono PCM."""
+    with wave.open(path, "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        data = handle.readframes(handle.getnframes())
+    if width != 2:
+        data = audioop.lin2lin(data, width, 2)
+    if channels > 1:
+        data = audioop.tomono(data, 2, 0.5, 0.5)
+    if rate != SAMPLE_RATE:
+        data, _ = audioop.ratecv(data, 2, 1, rate, SAMPLE_RATE, None)
+    return data
 
 
 async def synthesize(text: str) -> bytes:
@@ -93,6 +111,10 @@ async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--agent", choices=sorted(AGENTS), default="varsha")
     parser.add_argument("--turns", type=int, default=5)
+    parser.add_argument(
+        "--wav",
+        help="Replay this WAV file as the caller instead of Cartesia TTS (for offline tests).",
+    )
     args = parser.parse_args()
 
     key = os.environ["LIVEKIT_API_KEY"]
@@ -161,10 +183,11 @@ async def main() -> None:
             await asyncio.sleep(0.01)
 
     turns = VARSHAs_TURNS if args.agent == "varsha" else PRIYAS_TURNS
-    await keep_silent(4)  # let the greeting finish
+    wav_pcm = load_wav_pcm(args.wav) if args.wav else None
+    await keep_silent(10)  # let the greeting finish
     for index, text in enumerate(turns[: args.turns], start=1):
         print(f"caller {index}: {text}", flush=True)
-        await stream(await synthesize(text))
+        await stream(wav_pcm if wav_pcm is not None else await synthesize(text))
         await keep_silent(7)
         if not room.remote_participants:
             print("agent left the room", flush=True)
