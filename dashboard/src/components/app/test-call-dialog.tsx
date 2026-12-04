@@ -49,6 +49,7 @@ export function TestCallDialog({
   const [agentPresent, setAgentPresent] = React.useState(false);
   const [roomName, setRoomName] = React.useState("");
   const [meetUrl, setMeetUrl] = React.useState("");
+  const [audioBlocked, setAudioBlocked] = React.useState(false);
 
   const roomRef = React.useRef<Room | null>(null);
   const audioRef = React.useRef<HTMLDivElement | null>(null);
@@ -74,6 +75,7 @@ export function TestCallDialog({
       setError("");
       setAgentPresent(false);
       setMuted(false);
+      setAudioBlocked(false);
       return;
     }
 
@@ -112,6 +114,7 @@ export function TestCallDialog({
             const element = track.attach();
             element.autoplay = true;
             audioRef.current.appendChild(element);
+            void element.play().catch(() => setAudioBlocked(true));
           }
         });
         room.on(RoomEvent.TrackUnsubscribed, (track) => {
@@ -125,7 +128,10 @@ export function TestCallDialog({
         await Promise.race([
           room.connect(payload.url, payload.token),
           new Promise((_, reject) =>
-            window.setTimeout(() => reject(new Error("Timed out connecting to LiveKit after 12s.")), 12000),
+            window.setTimeout(
+              () => reject(new Error("Timed out connecting to LiveKit after 30s. Check your network and try again.")),
+              30000,
+            ),
           ),
         ]);
         if (cancelled) {
@@ -138,7 +144,15 @@ export function TestCallDialog({
         setAgentPresent(room.remoteParticipants.size > 0);
         setStatus("waiting");
 
-        void room.startAudio().catch(() => undefined);
+        // The click that opened this dialog is the user gesture browsers need
+        // for autoplay. Start audio immediately and surface a button if the
+        // browser still blocks it, instead of silently playing nothing.
+        void room
+          .startAudio()
+          .then(() => {
+            if (!room.canPlaybackAudio) setAudioBlocked(true);
+          })
+          .catch(() => setAudioBlocked(true));
         void room.localParticipant.setMicrophoneEnabled(true).catch(() => {
           setError("Microphone could not start. Allow microphone access in the browser and try again.");
         });
@@ -195,6 +209,17 @@ export function TestCallDialog({
     const next = !muted;
     await room.localParticipant.setMicrophoneEnabled(!next);
     setMuted(next);
+  };
+
+  const enableAudio = async () => {
+    const room = roomRef.current;
+    if (!room) return;
+    try {
+      await room.startAudio();
+      setAudioBlocked(!room.canPlaybackAudio);
+    } catch {
+      setAudioBlocked(true);
+    }
   };
 
   const statusMeta: Record<Status, { label: string; tone: "muted" | "info" | "success" | "danger" }> = {
@@ -266,6 +291,11 @@ export function TestCallDialog({
             >
               Trouble connecting? Open the room in a new tab
             </a>
+          ) : null}
+          {audioBlocked ? (
+            <Button variant="outline" size="sm" onClick={enableAudio}>
+              <Mic /> Click to enable agent audio
+            </Button>
           ) : null}
         </div>
 

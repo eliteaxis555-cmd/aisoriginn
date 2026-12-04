@@ -1599,6 +1599,7 @@ if __name__ == "__main__":
     worker_kwargs: dict[str, Any] = {"entrypoint_fnc": entrypoint}
     if os.environ.get("PORT"):
         worker_kwargs["port"] = int(os.environ["PORT"])
-    if os.environ.get("RENDER") or os.environ.get("LIVEKIT_IDLE_PROCESSES"):
-        worker_kwargs["num_idle_processes"] = int(os.environ.get("LIVEKIT_IDLE_PROCESSES", "1"))
+    # Keep one process warm even in `dev` mode. The LiveKit dev default is 0,
+    # which makes the first test call wait ~5s for a process to boot.
+    worker_kwargs["num_idle_processes"] = int(os.environ.get("LIVEKIT_IDLE_PROCESSES", "1"))
     cli.run_app(WorkerOptions(**worker_kwargs))
