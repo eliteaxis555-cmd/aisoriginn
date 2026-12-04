@@ -77,11 +77,15 @@ async def synthesize(text: str) -> bytes:
             "https://api.cartesia.ai/tts/bytes", json=payload, headers=headers
         )
         if response.status_code >= 400:
+            first_error = response.text
             payload["model_id"] = "sonic-2"
             response = await client.post(
                 "https://api.cartesia.ai/tts/bytes", json=payload, headers=headers
             )
-        response.raise_for_status()
+            if response.status_code >= 400:
+                raise RuntimeError(
+                    f"Cartesia TTS failed ({response.status_code}): {response.text} (sonic-3.5 said: {first_error})"
+                )
         return response.content
 
 
