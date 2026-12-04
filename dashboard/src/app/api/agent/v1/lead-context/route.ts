@@ -57,7 +57,10 @@ export async function GET(request: Request) {
       last_call_at: lead.last_call_at,
     },
     variables: {
+      ...(lead.custom_fields as Record<string, unknown> | undefined),
       lead_name: lead.name,
+      phone: lead.phone,
+      email: lead.email,
       city: lead.city,
       project: (lead.custom_fields as Record<string, string>)?.project ?? null,
       budget: (lead.qualification as Record<string, unknown>)?.budget_max

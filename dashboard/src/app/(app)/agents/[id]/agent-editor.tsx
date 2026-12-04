@@ -173,8 +173,8 @@ export function AgentEditor({
       variables: [
         ...prev.variables,
         {
-          name: `variable_${prev.variables.length + 1}`,
-          label: "New variable",
+          name: "",
+          label: "",
           sample: "",
           source: "lead",
         },
@@ -385,10 +385,10 @@ Disclosure (spoken first): ${form.disclosure}`;
   const routedNumbers = phoneNumbers.filter((number) => number.agentId === agent.id);
   const checks = [
     { label: "System prompt is not empty", ok: form.prompt.trim().length > 20 },
-    { label: "Disclosure text present", ok: form.disclosure.trim().length > 10 },
     { label: "Voice selected", ok: Boolean(form.voice) },
   ];
   const readyToPublish = checks.every((check) => check.ok);
+  const disclosureMissing = form.disclosure.trim().length === 0;
   const keysMissing = !savedKeys.groq || !savedKeys.cartesia;
 
   return (
@@ -484,16 +484,17 @@ Disclosure (spoken first): ${form.disclosure}`;
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label htmlFor="disclosure">
-                    Disclosure <span className="text-danger">*</span>
-                  </Label>
+                  <Label htmlFor="disclosure">Disclosure</Label>
                   <Textarea
                     id="disclosure"
                     value={form.disclosure}
                     onChange={(event) => set("disclosure", event.target.value)}
                     className="min-h-[72px] text-[13px]"
                   />
-                  <FieldHint>Automated assistant and recording notice. Required to publish.</FieldHint>
+                  <FieldHint>
+                    Recommended: automated assistant and recording notice. Leave empty if your
+                    compliance setup handles it elsewhere.
+                  </FieldHint>
                 </div>
 
                 <div className="space-y-1.5">
@@ -504,8 +505,10 @@ Disclosure (spoken first): ${form.disclosure}`;
                     </Button>
                   </div>
                   <p className="text-[11px] text-muted-foreground">
-                    Use <code className="rounded bg-surface-muted px-1 font-mono text-[10.5px]">{`{{name}}`}</code>{" "}
-                    in the prompt or first message. Values come from the lead, the campaign, or the sample below.
+                    These are values you already know about the lead — not questions. Use{" "}
+                    <code className="rounded bg-surface-muted px-1 font-mono text-[10.5px]">{`{{name}}`}</code>{" "}
+                    in the prompt or first message. The agent's questions come from the system prompt,
+                    not from this list.
                   </p>
                   <div className="overflow-hidden rounded-md border border-border">
                     {form.variables.map((variable, index) => (
@@ -1298,6 +1301,12 @@ Disclosure (spoken first): ${form.disclosure}`;
                 </p>
               ))}
             </div>
+            {disclosureMissing ? (
+              <Alert tone="warning" title="No disclosure text">
+                You can publish, but automated-call rules may require a disclosure. Add one before
+                calling real leads.
+              </Alert>
+            ) : null}
             {keysMissing ? (
               <Alert tone="warning" title="Provider keys not saved in the dashboard">
                 The worker will fall back to its own .env keys. Save Groq, Soniox and Cartesia keys

@@ -317,9 +317,6 @@ export async function publishAgentAction(
   if (input.prompt.trim().length < 20) {
     return { ok: false as const, message: "The system prompt is too short to publish." };
   }
-  if (input.disclosure.trim().length < 10) {
-    return { ok: false as const, message: "Add a disclosure line before publishing." };
-  }
 
   const { supabase, orgId, userId } = manager;
   const row = toRow(input);
