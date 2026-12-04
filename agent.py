@@ -25,6 +25,7 @@ from dataclasses import asdict, replace
 import logging
 import logging.handlers
 import os
+import re
 import sys
 import time
 from typing import Any, AsyncIterable, Optional
@@ -188,6 +189,7 @@ class TeluguRealEstateAgent(Agent):
         self._normalizer = normalizer
         self._policy = policy
         self._context_builder = context_builder
+        self._instructions_override = instructions_override
         self._session_id = session_id
         self._agent_session = agent_session
         self._call_logger = call_logger
@@ -197,6 +199,10 @@ class TeluguRealEstateAgent(Agent):
         # Which turn last wrote each fact. Prevents an old background extraction
         # from overwriting a newer explicit answer.
         self._fact_sources: dict[str, int] = {}
+
+    def _stable_prompt(self) -> str:
+        """Dashboard prompt when configured, otherwise the built-in prompt."""
+        return self._instructions_override or self._context_builder.build_system_prompt()
 
     def invalidate_active_turn(self) -> None:
         """Invalidates in-flight response generation on genuine caller interruption."""
@@ -475,7 +481,7 @@ class TeluguRealEstateAgent(Agent):
                 0,
                 lk_llm.ChatMessage(
                     role="system",
-                    content=[self._context_builder.build_system_prompt()],
+                    content=[self._stable_prompt()],
                 ),
             )
         if dynamic_context:
@@ -541,7 +547,7 @@ class TeluguRealEstateAgent(Agent):
         )
         if stable_sys is None:
             stable_sys = lk_llm.ChatMessage(
-                role="system", content=[self._context_builder.build_system_prompt()]
+                role="system", content=[self._stable_prompt()]
             )
 
         new_ctx = lk_llm.ChatContext()
@@ -802,7 +808,7 @@ class TeluguRealEstateAgent(Agent):
         if self._call_logger:
             self._call_logger.record_turn_response(current_turn_id, "[LLM Generation]", "LLM_GENERATE")
 
-        stable_system_prompt = self._context_builder.build_system_prompt()
+        stable_system_prompt = self._stable_prompt()
         if not any(getattr(item, "role", None) == "system" for item in turn_ctx.items):
             turn_ctx.items.insert(
                 0,
@@ -816,6 +822,31 @@ class TeluguRealEstateAgent(Agent):
             preemptive_ctx_preserved=True,
             context_injected_at_llm_node=True,
         )
+
+
+_TEMPLATE_RE = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
+
+
+def render_template(
+    text: str, variables: dict[str, Any], *, keep_unknown: bool = False
+) -> str:
+    """Replace {{variable}} placeholders with lead/campaign values.
+
+    Unknown placeholders are removed by default so template tokens are never
+    spoken or sent to the model. A known key with no value becomes an empty
+    string.
+    """
+    if not text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in variables:
+            return match.group(0) if keep_unknown else ""
+        value = variables.get(key)
+        return "" if value is None else str(value)
+
+    return _TEMPLATE_RE.sub(_replace, text)
 
 
 def validate_environment(
@@ -875,7 +906,9 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
 
     # 1b. Load dashboard configuration + lead context (best effort, never blocks the call)
-    platform = PlatformClient.from_env()
+    # Construct the HTTP client in a worker thread: SSL context creation is
+    # synchronous and otherwise blocks the audio loop for ~300ms per call.
+    platform = await asyncio.to_thread(PlatformClient.from_env)
     platform_ctx = resolve_context(
         getattr(ctx.job, "metadata", None),
         getattr(ctx.room, "metadata", None),
@@ -884,13 +917,20 @@ async def entrypoint(ctx: JobContext) -> None:
     platform_config: Optional[dict[str, Any]] = None
     platform_lead: Optional[dict[str, Any]] = None
     if platform.enabled:
-        platform_config = await platform.get_config()
-        if platform_ctx.lead_id:
-            platform_lead = await platform.get_lead_context(platform_ctx.lead_id, platform_ctx.call_id)
+        # Fetch lead context in parallel; only the config is needed before
+        # provider construction, so this saves a full round trip.
+        lead_task = (
+            asyncio.create_task(platform.get_lead_context(platform_ctx.lead_id, platform_ctx.call_id))
+            if platform_ctx.lead_id
+            else None
+        )
+        platform_config = await platform.get_config(platform_ctx.agent_id)
+        platform_lead = await lead_task if lead_task is not None else None
         log.info(
             "platform.context_loaded",
             call_id=platform_ctx.call_id,
             lead_id=platform_ctx.lead_id,
+            agent_id=platform_ctx.agent_id,
             has_config=bool(platform_config),
             has_lead=bool(platform_lead),
         )
@@ -914,6 +954,40 @@ async def entrypoint(ctx: JobContext) -> None:
     tts_cfg = platform_agent_cfg.get("tts") or {}
     behavior_cfg = platform_agent_cfg.get("behavior") or {}
 
+    # Lead + campaign values used by {{placeholders}} in the prompt, first
+    # message and disclosure. The dashboard preview uses the same names.
+    platform_variables: dict[str, Any] = {}
+    if platform_lead:
+        platform_variables.update(platform_lead.get("variables") or {})
+        lead_row = platform_lead.get("lead") or {}
+        platform_variables.setdefault("lead_name", lead_row.get("name"))
+        platform_variables.setdefault("city", lead_row.get("city"))
+        qualification = lead_row.get("qualification") or {}
+        platform_variables.setdefault("budget", qualification.get("budget_max"))
+        platform_variables.setdefault("project", (lead_row.get("custom_fields") or {}).get("project"))
+
+    system_prompt = render_template(
+        str(platform_agent_cfg.get("system_prompt") or ""), platform_variables
+    )
+    disclosure_text = render_template(
+        str(platform_agent_cfg.get("disclosure_text") or ""), platform_variables
+    )
+    if disclosure_text:
+        system_prompt = (
+            f"{system_prompt}\n\nDisclosure that must be communicated at the start "
+            f"of the call:\n{disclosure_text}"
+        )
+    first_message = render_template(
+        str(platform_agent_cfg.get("first_message") or GREETING_TEXT), platform_variables
+    )
+    first_message = re.sub(r"\s{2,}", " ", first_message).strip() or GREETING_TEXT
+    log.info(
+        "agent.template_rendered",
+        variables=sorted(key for key, value in platform_variables.items() if value not in (None, "")),
+        prompt_chars=len(system_prompt),
+        first_message_chars=len(first_message),
+    )
+
     validate_environment(platform_providers, platform_agent_cfg)
 
     groq_key = platform_providers.get("groq") or os.environ.get("GROQ_API_KEY", "").strip()
@@ -928,25 +1002,29 @@ async def entrypoint(ctx: JobContext) -> None:
     if stt_provider_choice == "whisper":
         stt_model = str(stt_cfg.get("model") or "whisper-large-v3")
         log.info("stt.provider_selected", provider="openai_whisper", model=stt_model)
-        stt_provider = openai.STT(
-            model=stt_model,
-            language=stt_language,
-            api_key=groq_key,
-            base_url="https://api.groq.com/openai/v1",
+        stt_provider = await asyncio.to_thread(
+            lambda: openai.STT(
+                model=stt_model,
+                language=stt_language,
+                api_key=groq_key,
+                base_url="https://api.groq.com/openai/v1",
+            )
         )
     else:
         stt_model = str(stt_cfg.get("model") or "stt-rt-v5")
         soniox_base_url = os.environ.get("SONIOX_BASE_URL", "wss://stt-rt.in.soniox.com/transcribe-websocket")
         soniox_endpoint_ms = max(500, min(3000, int(os.environ.get("SONIOX_ENDPOINT_DELAY_MS", "500"))))
         log.info("stt.provider_selected", provider="soniox", model=stt_model, language=stt_language)
-        stt_provider = soniox.STT(
-            api_key=soniox_key,
-            base_url=soniox_base_url,
-            params=soniox.stt.STTOptions(
-                model=stt_model,
-                language_hints=[stt_language, "en"],
-                max_endpoint_delay_ms=soniox_endpoint_ms,
-            ),
+        stt_provider = await asyncio.to_thread(
+            lambda: soniox.STT(
+                api_key=soniox_key,
+                base_url=soniox_base_url,
+                params=soniox.stt.STTOptions(
+                    model=stt_model,
+                    language_hints=[stt_language, "en"],
+                    max_endpoint_delay_ms=soniox_endpoint_ms,
+                ),
+            )
         )
 
     # LLM: Groq (OpenAI-compatible). The dashboard can change model, temperature
@@ -962,7 +1040,7 @@ async def entrypoint(ctx: JobContext) -> None:
     reasoning_effort = os.environ.get("GROQ_REASONING_EFFORT", "low").strip()
     if reasoning_effort and "gpt-oss" in llm_model:
         llm_kwargs["reasoning_effort"] = reasoning_effort
-    llm_provider = openai.LLM(**llm_kwargs)
+    llm_provider = await asyncio.to_thread(lambda: openai.LLM(**llm_kwargs))
     log.info(
         "llm.provider_selected",
         provider="groq",
@@ -977,18 +1055,27 @@ async def entrypoint(ctx: JobContext) -> None:
     if not (len(voice) == 36 and voice.count("-") == 4):
         voice = os.environ.get("CARTESIA_VOICE_ID", "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d")
     tts_speed = tts_cfg.get("speed")
-    tts_provider = cartesia.TTS(
-        api_key=cartesia_key,
-        model=os.environ.get("CARTESIA_MODEL", "sonic-3.5"),
-        voice=voice,
-        language=stt_language,
-        speed=float(tts_speed) if tts_speed not in (None, "") else None,
-        word_timestamps=False,
+    tts_emotion = (
+        str(tts_cfg.get("emotion") or "").strip()
+        or os.environ.get("CARTESIA_EMOTION", "").strip()
+        or None
     )
-    log.info("tts.provider_selected", provider="cartesia", voice=voice)
+    tts_provider = await asyncio.to_thread(
+        lambda: cartesia.TTS(
+            api_key=cartesia_key,
+            model=os.environ.get("CARTESIA_MODEL", "sonic-3.5"),
+            voice=voice,
+            language=stt_language,
+            speed=float(tts_speed) if tts_speed not in (None, "") else None,
+            emotion=tts_emotion,
+            word_timestamps=False,
+        )
+    )
+    log.info("tts.provider_selected", provider="cartesia", voice=voice, emotion=tts_emotion)
 
-    # VAD: Silero Voice Activity Detector
-    vad_provider = silero.VAD.load()
+    # VAD: Silero Voice Activity Detector (model load is blocking; keep it off
+    # the audio loop).
+    vad_provider = await asyncio.to_thread(silero.VAD.load)
 
     # 4. Create LiveKit 1.x AgentSession with dashboard behavior settings
     sensitivity = str(behavior_cfg.get("turn_sensitivity") or "medium").lower()
@@ -1000,11 +1087,14 @@ async def entrypoint(ctx: JobContext) -> None:
     min_interruption_words = int(os.environ.get("MIN_INTERRUPTION_WORDS", "2"))
     allow_interruptions = bool(behavior_cfg.get("interruption_allowed", True))
     max_call_seconds = int(platform_agent_cfg.get("max_call_seconds") or 600)
+    silence_timeout = float(behavior_cfg.get("silence_timeout_seconds") or 0) or None
+    silence_message = str(behavior_cfg.get("silence_message") or "").strip()
     log.info(
         "behavior.applied",
         sensitivity=sensitivity,
         allow_interruptions=allow_interruptions,
         max_call_seconds=max_call_seconds,
+        silence_timeout=silence_timeout,
     )
     preemptive_enabled = os.environ.get("PREEMPTIVE_GENERATION", "true").lower() in ("true", "1", "yes")
     preemptive_tts_enabled = os.environ.get("PREEMPTIVE_TTS", "false").lower() in ("true", "1", "yes")
@@ -1024,6 +1114,7 @@ async def entrypoint(ctx: JobContext) -> None:
         min_interruption_words=min_interruption_words,
         min_endpointing_delay=min_endpointing,
         max_endpointing_delay=max_endpointing,
+        user_away_timeout=silence_timeout,
         preemptive_generation=preemptive_opts,
     )
 
@@ -1037,7 +1128,7 @@ async def entrypoint(ctx: JobContext) -> None:
         session_id=session_id,
         agent_session=session_voice,
         call_logger=call_logger,
-        instructions_override=((platform_config or {}).get("agent") or {}).get("system_prompt"),
+        instructions_override=system_prompt or None,
     )
 
     # 5b. Async LLM fact extraction. Disabled automatically if the key is
@@ -1045,7 +1136,8 @@ async def entrypoint(ctx: JobContext) -> None:
     # provider can never take the phone call down.
     if _env_bool("LLM_EXTRACTION_ENABLED", True):
         try:
-            extractor = LLMExtractor(
+            extractor = await asyncio.to_thread(
+                LLMExtractor,
                 api_key=os.environ.get("GROQ_API_KEY"),
                 model=os.environ.get("LLM_EXTRACTION_MODEL"),
                 timeout_s=float(
@@ -1075,9 +1167,12 @@ async def entrypoint(ctx: JobContext) -> None:
     else:
         log.info("llm_extraction.disabled_by_env")
 
-    # 5c. Tell the dashboard the call has started (call row appears live)
+    # 5c. Tell the dashboard the call has started (call row appears live).
+    # Fire-and-forget: the greeting must not wait for a dashboard round trip.
     if platform.enabled:
-        await platform.call_started(platform_ctx, lead=platform_lead)
+        call_started_task = asyncio.create_task(
+            platform.call_started(platform_ctx, lead=platform_lead)
+        )
 
     # 4b. Wire Phase 1 documented LiveKit session events (Transcript, Latency, & State)
     @session_voice.on("user_input_transcribed")
@@ -1115,6 +1210,9 @@ async def entrypoint(ctx: JobContext) -> None:
         T0 now comes from the SDK's `stopped_speaking_at` on the user ChatMessage.
         """
         log.info("agent.user_state_changed", old_state=ev.old_state, new_state=ev.new_state)
+        if ev.new_state == "away" and silence_message:
+            log.info("agent.silence_nudge", message=silence_message)
+            session_voice.say(silence_message)
         if ev.new_state == "speaking" and session_voice.agent_state in ("speaking", "thinking"):
             ts_ms = (ev.created_at * 1000) if hasattr(ev, "created_at") and ev.created_at else time.time() * 1000
             pending_turn_id = session.current_turn_id + 1
@@ -1465,7 +1563,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # 7. Greet the user in Telugu using the dashboard's first message (TTS).
     # The pre-recorded WAV greeting is intentionally disabled.
-    greeting_text = platform_agent_cfg.get("first_message") or GREETING_TEXT
+    greeting_text = first_message or GREETING_TEXT
     log.info("agent.greeting_start", mode="tts")
     greeting_handle = session_voice.say(greeting_text)
     # SpeechHandle.wait_for_playout() provides a clean coroutine for asyncio.create_task

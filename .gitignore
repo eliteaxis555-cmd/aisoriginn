@@ -27,11 +27,15 @@ scratch/
 
 # Archives & OS files
 *.zip
+*.7z
 .DS_Store
 Thumbs.db
 
 # Call logs storage
 call_logs/
+
+# TTS listening previews (raw vs normalized)
+tts_preview/
 
 # Temporary local test outputs/scripts
 test-call.txt

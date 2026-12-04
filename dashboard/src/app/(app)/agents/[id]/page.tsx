@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, FlaskConical, Upload } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 
-import { getAgent, getSessionContext } from "@/lib/data";
+import { getAgent, getSessionContext, listPhoneNumbers } from "@/lib/data";
 import { AGENT_STATUS } from "@/lib/constants";
+import { secretLast4 } from "@/lib/secrets";
 import { PageHeader } from "@/components/app/page-header";
 import { StatusBadge } from "@/components/app/status-badge";
 import { Button } from "@/components/ui/button";
@@ -15,11 +16,17 @@ export const metadata: Metadata = { title: "Agent editor" };
 
 export default async function AgentDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const [result, session] = await Promise.all([getAgent(id), getSessionContext()]);
+  const [result, session, numbers] = await Promise.all([
+    getAgent(id),
+    getSessionContext(),
+    listPhoneNumbers(),
+  ]);
   if (!result) notFound();
 
   const { agent, versions, tools, documents } = result;
   const canWrite = ["owner", "admin"].includes(session.user.role);
+  const settings = (session.org.settings as Record<string, unknown> | undefined) ?? {};
+  const keys = (settings.provider_keys as Record<string, unknown> | undefined) ?? {};
 
   return (
     <div>
@@ -35,18 +42,11 @@ export default async function AgentDetailPage({ params }: { params: Promise<{ id
           </>
         }
         actions={
-          <>
-            <Button variant="ghost" size="sm" asChild>
-              <Link href="/agents">
-                <ArrowLeft /> All agents
-              </Link>
-            </Button>
-            {canWrite ? (
-              <Button size="sm">
-                <Upload /> Publish
-              </Button>
-            ) : null}
-          </>
+          <Button variant="ghost" size="sm" asChild>
+            <Link href="/agents">
+              <ArrowLeft /> All agents
+            </Link>
+          </Button>
         }
       />
       <AgentEditor
@@ -55,6 +55,18 @@ export default async function AgentDetailPage({ params }: { params: Promise<{ id
         tools={tools}
         documents={documents}
         canWrite={canWrite}
+        providerStatus={{
+          groq: secretLast4(keys.groq),
+          soniox: secretLast4(keys.soniox),
+          cartesia: secretLast4(keys.cartesia),
+        }}
+        livekitUrl={(settings.livekit_url as string | undefined) ?? process.env.LIVEKIT_URL ?? ""}
+        phoneNumbers={numbers.map((number) => ({
+          id: number.id,
+          e164: number.e164,
+          label: number.label,
+          agentId: number.inbound_agent_id,
+        }))}
       />
     </div>
   );

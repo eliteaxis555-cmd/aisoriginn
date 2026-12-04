@@ -22,7 +22,7 @@ export default async function AgentsPage() {
     <div>
       <PageHeader
         title="Agents"
-        description="Each agent carries a prompt, voice pipeline, tools and knowledge. Campaigns pin to a published version."
+        description="Each agent carries a prompt, voice pipeline, tools and knowledge. Publish a version when you want a rollback point."
         actions={
           canManage ? (
             <Button asChild>

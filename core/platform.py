@@ -34,6 +34,7 @@ class PlatformContext:
     call_id: Optional[str] = None
     lead_id: Optional[str] = None
     campaign_id: Optional[str] = None
+    agent_id: Optional[str] = None
     room: Optional[str] = None
     is_test: bool = False
 
@@ -53,11 +54,14 @@ def parse_metadata(raw: Optional[str]) -> dict[str, Any]:
 
 
 def resolve_context(job_metadata: Optional[str], room_metadata: Optional[str], room_name: Optional[str]) -> PlatformContext:
-    meta = parse_metadata(job_metadata) or parse_metadata(room_metadata)
+    # Merge both sources: automatic dispatch usually carries room metadata,
+    # while explicit dispatch can add job metadata. Job values win on conflict.
+    meta = {**parse_metadata(room_metadata), **parse_metadata(job_metadata)}
     return PlatformContext(
         call_id=str(meta["call_id"]) if meta.get("call_id") else os.environ.get("PLATFORM_CALL_ID"),
         lead_id=str(meta["lead_id"]) if meta.get("lead_id") else os.environ.get("PLATFORM_LEAD_ID"),
         campaign_id=str(meta["campaign_id"]) if meta.get("campaign_id") else os.environ.get("PLATFORM_CAMPAIGN_ID"),
+        agent_id=str(meta["agent_id"]) if meta.get("agent_id") else os.environ.get("PLATFORM_AGENT_ID"),
         room=room_name,
         is_test=bool(meta.get("is_test"))
         or os.environ.get("PLATFORM_IS_TEST", "").strip().lower() in _TRUE,
@@ -65,13 +69,13 @@ def resolve_context(job_metadata: Optional[str], room_metadata: Optional[str], r
 
 
 class PlatformClient:
-    def __init__(self, base_url: str, agent_id: str, secret: str, timeout: float = 6.0) -> None:
+    def __init__(self, base_url: str, agent_id: str, secret: str, timeout: float = 5.0) -> None:
         self.enabled = True
         self.agent_id = agent_id
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {secret}"},
-            timeout=httpx.Timeout(timeout, connect=3.0),
+            timeout=httpx.Timeout(timeout, connect=2.5),
         )
 
     @classmethod
@@ -93,8 +97,12 @@ class PlatformClient:
         secret = os.environ.get("PLATFORM_AGENT_SECRET", "").strip()
         if not (enabled and base_url and agent_id and secret):
             return cls.disabled()
+        try:
+            timeout = float(os.environ.get("PLATFORM_TIMEOUT_SECONDS", "5"))
+        except ValueError:
+            timeout = 5.0
         log.info("platform.client_enabled", base_url=base_url, agent_id=agent_id)
-        return cls(base_url, agent_id, secret)
+        return cls(base_url, agent_id, secret, timeout=timeout)
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -103,11 +111,15 @@ class PlatformClient:
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
-    async def get_config(self) -> Optional[dict[str, Any]]:
+    async def get_config(self, agent_id: Optional[str] = None) -> Optional[dict[str, Any]]:
         if not self.enabled:
             return None
+        params = {}
+        requested = (agent_id or "").strip()
+        if requested and requested != self.agent_id:
+            params["agent_id"] = requested
         try:
-            response = await self._client.get("/api/agent/v1/config")
+            response = await self._client.get("/api/agent/v1/config", params=params)
             response.raise_for_status()
             return response.json()
         except Exception as exc:
@@ -147,7 +159,7 @@ class PlatformClient:
             response.raise_for_status()
             return response.json()
         except Exception as exc:
-            log.warning("platform.event_failed", event=event, error=str(exc))
+            log.warning("platform.event_failed", event_name=event, error=str(exc))
             return None
 
     async def call_started(
@@ -167,6 +179,7 @@ class PlatformClient:
                 "call_id": ctx.call_id,
                 "lead_id": ctx.lead_id,
                 "campaign_id": ctx.campaign_id,
+                "agent_id": ctx.agent_id or self.agent_id,
                 "room": ctx.room,
                 "direction": direction,
                 "from_number": from_number,
@@ -183,6 +196,7 @@ class PlatformClient:
         status: str = "COMPLETED",
     ) -> Optional[dict[str, Any]]:
         payload = build_call_ended_payload(ctx, call_data, status=status)
+        payload["agent_id"] = ctx.agent_id or self.agent_id
         return await self._post_event(
             "call.ended",
             payload,

@@ -157,7 +157,7 @@ export interface AgentVariable {
 export interface VoiceSettings {
   stt: { provider: string; model: string; language: string };
   llm: { provider: string; model: string; temperature: number; max_tokens: number };
-  tts: { provider: string; voice: string; speed: number };
+  tts: { provider: string; voice: string; speed: number; emotion?: string };
 }
 
 export interface AgentBehavior {

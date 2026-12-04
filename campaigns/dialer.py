@@ -80,6 +80,7 @@ class RoomDialer:
                 "call_id": call_id,
                 "lead_id": lead.id,
                 "campaign_id": campaign.id,
+                "agent_id": campaign.agent_id,
                 "is_test": False,
             }
         )

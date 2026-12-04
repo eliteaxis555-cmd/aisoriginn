@@ -2,7 +2,7 @@ import puppeteer from "puppeteer-core";
 
 const CHROME = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const BASE = "http://localhost:3000";
-const AGENT = "da39a0c2-1ad3-469a-915c-74d4c026ef01";
+const AGENT = process.env.TEST_AGENT_ID ?? "da39a0c2-1ad3-469a-915c-74d4c026ef01";
 
 const browser = await puppeteer.launch({
   executablePath: CHROME,
@@ -21,11 +21,16 @@ page.on("console", (message) => console.log("console:", message.type(), message.
 page.on("pageerror", (error) => console.log("pageerror:", String(error).slice(0, 200)));
 
 await page.goto(`${BASE}/login`, { waitUntil: "networkidle2", timeout: 120000 });
-await page.type("#email", "ravi@srivaastu.in");
-await page.type("#password", "Vaani@2026");
-await Promise.all([page.waitForNavigation({ waitUntil: "networkidle2" }), page.click("button[type=submit]")]);
+await page.waitForSelector("#email", { visible: true });
+await new Promise((resolve) => setTimeout(resolve, 800));
+await page.type("#email", "ravi@srivaastu.in", { delay: 10 });
+await page.type("#password", "Vaani@2026", { delay: 10 });
+await Promise.all([
+  page.waitForNavigation({ waitUntil: "networkidle2", timeout: 120000 }),
+  page.click("button[type=submit]"),
+]);
 
-await page.goto(`${BASE}/agents/${AGENT}`, { waitUntil: "networkidle2" });
+await page.goto(`${BASE}/agents/${AGENT}`, { waitUntil: "networkidle2", timeout: 120000 });
 const tabs = await page.$$eval('[role="tab"]', (nodes) => nodes.map((node) => node.textContent?.trim()));
 console.log("tabs:", JSON.stringify(tabs));
 

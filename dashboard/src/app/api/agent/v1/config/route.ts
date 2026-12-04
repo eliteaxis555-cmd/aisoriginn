@@ -9,21 +9,46 @@ export async function GET(request: Request) {
   if (!identity) return unauthorized();
 
   const admin = createSupabaseAdminClient();
+  const url = new URL(request.url);
+
+  // The worker authenticates with one credential but may load any agent in the
+  // same organisation. Room metadata carries the agent id for test calls and
+  // campaign calls, so a single deployment can serve every agent.
+  let agentId = identity.agentId;
+  const requestedAgentId = url.searchParams.get("agent_id");
+  if (requestedAgentId && requestedAgentId !== identity.agentId) {
+    const { data: candidate } = await admin
+      .from("agents")
+      .select("id")
+      .eq("id", requestedAgentId)
+      .eq("org_id", identity.orgId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (candidate) agentId = candidate.id as string;
+  }
+
   const { data: agent, error } = await admin
     .from("agents")
     .select("*")
-    .eq("id", identity.agentId)
+    .eq("id", agentId)
     .eq("org_id", identity.orgId)
     .maybeSingle();
 
   if (error || !agent) return agentJson({ error: "agent_not_found" }, 404);
 
+  // A successful config load means the worker is alive. The connection tab
+  // uses this instead of faking a health check.
+  await admin
+    .from("agents")
+    .update({ last_heartbeat_at: new Date().toISOString() })
+    .eq("id", agentId);
+
   const [{ data: tools }, { data: knowledge }, { data: org }] = await Promise.all([
     admin
       .from("agent_tools")
       .select("tool_key, kind, enabled, display_name, description, input_schema, config")
-      .eq("agent_id", identity.agentId),
-    admin.from("agent_knowledge").select("document_id").eq("agent_id", identity.agentId),
+      .eq("agent_id", agentId),
+    admin.from("agent_knowledge").select("document_id").eq("agent_id", agentId),
     admin.from("organizations").select("settings").eq("id", identity.orgId).maybeSingle(),
   ]);
 

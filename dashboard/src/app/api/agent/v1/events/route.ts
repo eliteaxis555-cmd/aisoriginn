@@ -72,7 +72,6 @@ export async function POST(request: Request) {
     body.idempotency_key ??
       `${String(body.call_id ?? body.room ?? "unknown")}:${event}:${String(body.seq ?? "")}`,
   );
-
   const { data: existing } = await admin
     .from("webhook_events")
     .select("id, processed_at")
@@ -102,14 +101,16 @@ export async function POST(request: Request) {
     webhookId = inserted.id as string;
   }
 
+  const eventAgentId = await resolveEventAgentId(identity.orgId, identity.agentId, body.agent_id);
+
   try {
     let result: Record<string, unknown> = { ok: true };
 
     if (event === "call.started") {
-      const callId = await startCall(identity.orgId, identity.agentId, body);
+      const callId = await startCall(identity.orgId, eventAgentId, body);
       result = { ok: true, call_id: callId };
     } else if (event === "call.ended") {
-      const callId = await endCall(identity.orgId, identity.agentId, body);
+      const callId = await endCall(identity.orgId, eventAgentId, body);
       result = { ok: true, call_id: callId };
     } else {
       await appendTurn(identity.orgId, body);
@@ -126,6 +127,25 @@ export async function POST(request: Request) {
     await admin.from("webhook_events").update({ error: message }).eq("id", webhookId);
     return agentJson({ error: message }, 500);
   }
+}
+
+async function resolveEventAgentId(
+  orgId: string,
+  fallback: string,
+  requested: unknown,
+): Promise<string> {
+  if (!requested) return fallback;
+  const agentId = String(requested);
+  if (agentId === fallback) return fallback;
+
+  const admin = createSupabaseAdminClient();
+  const { data } = await admin
+    .from("agents")
+    .select("id")
+    .eq("id", agentId)
+    .eq("org_id", orgId)
+    .maybeSingle();
+  return (data?.id as string | undefined) ?? fallback;
 }
 
 async function startCall(orgId: string, agentId: string, body: Record<string, unknown>) {

@@ -2,21 +2,25 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Bot,
   Check,
   FlaskConical,
   Globe,
+  KeyRound,
+  Loader2,
   Mic,
   Plus,
   Save,
-  Sparkles,
-  Undo2,
+  Trash2,
   Upload,
+  Undo2,
+  Volume2,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import type { Agent, AgentTool, AgentVersion, KbDocument } from "@/lib/types";
+import type { Agent, AgentTool, AgentVariable, AgentVersion, KbDocument } from "@/lib/types";
 import { AGENT_STATUS, TOOL_CATALOG } from "@/lib/constants";
 import { cn, initials } from "@/lib/utils";
 import { formatDateTime, relativeTime } from "@/lib/format";
@@ -45,6 +49,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  publishAgentAction,
+  rollbackAgentAction,
+  saveAgentDraftAction,
+  type AgentSaveInput,
+} from "../actions";
+import { saveProviderKeysAction } from "../../settings/providers/actions";
 
 const TABS = [
   "profile",
@@ -58,19 +69,44 @@ const TABS = [
   "test",
 ] as const;
 
+const VOICE_SUGGESTIONS = [
+  { id: "a395c9a3-db64-4afb-b0e7-f8e03859d012", label: "Telugu — Meera (current)" },
+  { id: "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d", label: "Telugu — Default" },
+];
+
+interface ProviderStatus {
+  groq?: string | null;
+  soniox?: string | null;
+  cartesia?: string | null;
+}
+
+interface PhoneRow {
+  id: string;
+  e164: string;
+  label: string | null;
+  agentId: string | null;
+}
+
 export function AgentEditor({
   agent,
   versions,
   tools,
   documents,
   canWrite,
+  providerStatus,
+  livekitUrl,
+  phoneNumbers,
 }: {
   agent: Agent;
   versions: AgentVersion[];
   tools: AgentTool[];
   documents: Array<KbDocument & { linked?: boolean }>;
   canWrite: boolean;
+  providerStatus: ProviderStatus;
+  livekitUrl: string;
+  phoneNumbers: PhoneRow[];
 }) {
+  const router = useRouter();
   const [form, setForm] = React.useState({
     name: agent.name,
     description: agent.description ?? "",
@@ -78,39 +114,124 @@ export function AgentEditor({
     firstMessage: agent.first_message ?? "",
     disclosure: agent.disclosure_text,
     prompt: agent.system_prompt,
-    sttProvider: agent.stt.provider,
-    sttModel: agent.stt.model,
-    llmProvider: agent.llm.provider,
-    llmModel: agent.llm.model,
-    temperature: String(agent.llm.temperature),
-    maxTokens: String(agent.llm.max_tokens),
-    ttsProvider: agent.tts.provider,
-    voice: agent.tts.voice,
-    speed: String(agent.tts.speed),
-    turnSensitivity: agent.behavior.turn_sensitivity,
-    interruption: agent.behavior.interruption_allowed,
-    silenceTimeout: String(agent.behavior.silence_timeout_seconds),
-    silenceMessage: agent.behavior.silence_message,
-    voicemail: agent.behavior.voicemail_detection,
-    maxCallSeconds: String(agent.max_call_seconds),
-    endPhrases: agent.behavior.end_call_phrases.join(", "),
+    variables: (agent.variables ?? []) as AgentVariable[],
+    sttProvider: agent.stt?.provider ?? "soniox",
+    sttModel: agent.stt?.model ?? "stt-rt-v5",
+    sttLanguage: agent.stt?.language ?? "te",
+    llmProvider: agent.llm?.provider ?? "groq",
+    llmModel: agent.llm?.model ?? "openai/gpt-oss-20b",
+    temperature: String(agent.llm?.temperature ?? 0.6),
+    maxTokens: String(agent.llm?.max_tokens ?? 512),
+    ttsProvider: agent.tts?.provider ?? "cartesia",
+    voice: agent.tts?.voice ?? "",
+    speed: String(agent.tts?.speed ?? 1),
+    emotion: agent.tts?.emotion ?? "",
+    turnSensitivity: agent.behavior?.turn_sensitivity ?? "medium",
+    interruption: agent.behavior?.interruption_allowed ?? true,
+    silenceTimeout: String(agent.behavior?.silence_timeout_seconds ?? 6),
+    silenceMessage: agent.behavior?.silence_message ?? "",
+    voicemail: agent.behavior?.voicemail_detection ?? false,
+    maxCallSeconds: String(agent.max_call_seconds ?? 600),
+    endPhrases: (agent.behavior?.end_call_phrases ?? []).join(", "),
+    recordingEnabled: agent.recording_enabled ?? true,
   });
-  const [toolState, setToolState] = React.useState(tools);
+  const [toolState, setToolState] = React.useState<AgentTool[]>(tools);
   const [linkedDocs, setLinkedDocs] = React.useState(
     new Set(documents.filter((document) => document.linked).map((document) => document.id)),
   );
   const [dirty, setDirty] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [publishing, setPublishing] = React.useState(false);
   const [publishOpen, setPublishOpen] = React.useState(false);
   const [versionNote, setVersionNote] = React.useState("");
   const [testOpen, setTestOpen] = React.useState(false);
   const [testLead, setTestLead] = React.useState("Srinivas Rao · +919876510000");
+  const [activeVersionId, setActiveVersionId] = React.useState(agent.active_version_id);
+  const [savedKeys, setSavedKeys] = React.useState<ProviderStatus>(providerStatus);
+  const [keyValues, setKeyValues] = React.useState({ groq: "", soniox: "", cartesia: "" });
+  const [keysSaving, setKeysSaving] = React.useState(false);
+  const [previewing, setPreviewing] = React.useState(false);
 
   const set = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }));
     setDirty(true);
   };
 
-  const assembledPrompt = `${form.prompt}
+  const updateVariable = (index: number, key: keyof AgentVariable, value: string) => {
+    setForm((prev) => {
+      const variables = prev.variables.map((variable, position) =>
+        position === index ? { ...variable, [key]: value } : variable,
+      );
+      return { ...prev, variables };
+    });
+    setDirty(true);
+  };
+
+  const addVariable = () => {
+    setForm((prev) => ({
+      ...prev,
+      variables: [
+        ...prev.variables,
+        {
+          name: `variable_${prev.variables.length + 1}`,
+          label: "New variable",
+          sample: "",
+          source: "lead",
+        },
+      ],
+    }));
+    setDirty(true);
+  };
+
+  const removeVariable = (index: number) => {
+    setForm((prev) => ({
+      ...prev,
+      variables: prev.variables.filter((_, position) => position !== index),
+    }));
+    setDirty(true);
+  };
+
+  const toggleTool = (key: string, enabled: boolean) => {
+    setToolState((prev) => {
+      const existing = prev.find((tool) => tool.tool_key === key);
+      if (existing) {
+        return prev.map((tool) => (tool.tool_key === key ? { ...tool, enabled } : tool));
+      }
+      const catalog = TOOL_CATALOG.find((entry) => entry.key === key);
+      return [
+        ...prev,
+        {
+          id: `local-${key}`,
+          org_id: agent.org_id,
+          agent_id: agent.id,
+          tool_key: key,
+          kind: "builtin" as const,
+          enabled,
+          display_name: catalog?.name ?? key,
+          description: catalog?.description ?? null,
+          input_schema: null,
+          endpoint_url: null,
+          http_method: null,
+          timeout_ms: 5000,
+          config: {},
+        },
+      ];
+    });
+    setDirty(true);
+  };
+
+  const sampleValues = React.useMemo(() => {
+    const values: Record<string, string> = {};
+    for (const variable of form.variables) {
+      values[variable.name] = variable.sample || `{{${variable.name}}}`;
+    }
+    return values;
+  }, [form.variables]);
+
+  const renderSample = (text: string) =>
+    text.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (match, key: string) => sampleValues[key] ?? match);
+
+  const assembledPrompt = `${renderSample(form.prompt)}
 
 ---
 Lead variables
@@ -119,7 +240,156 @@ city: {{city}}             budget: {{budget}}
 
 Disclosure (spoken first): ${form.disclosure}`;
 
+  const buildInput = (): AgentSaveInput => ({
+    name: form.name,
+    description: form.description,
+    language: form.language,
+    firstMessage: form.firstMessage,
+    disclosure: form.disclosure,
+    prompt: form.prompt,
+    variables: form.variables,
+    stt: {
+      provider: form.sttProvider,
+      model: form.sttModel,
+      language: form.sttLanguage,
+    },
+    llm: {
+      provider: form.llmProvider,
+      model: form.llmModel,
+      temperature: Number(form.temperature),
+      max_tokens: Number(form.maxTokens),
+    },
+    tts: {
+      provider: form.ttsProvider,
+      voice: form.voice,
+      speed: Number(form.speed),
+      emotion: form.emotion,
+    },
+    behavior: {
+      turn_sensitivity: form.turnSensitivity,
+      interruption_allowed: form.interruption,
+      silence_timeout_seconds: Number(form.silenceTimeout),
+      silence_message: form.silenceMessage,
+      voicemail_detection: form.voicemail,
+      end_call_phrases: form.endPhrases
+        .split(",")
+        .map((phrase) => phrase.trim())
+        .filter(Boolean),
+      transfer_enabled: Boolean(agent.behavior.transfer_enabled),
+    },
+    maxCallSeconds: Number(form.maxCallSeconds),
+    recordingEnabled: form.recordingEnabled,
+  });
+
+  const toolPayload = toolState.map((tool) => ({
+    tool_key: tool.tool_key,
+    enabled: tool.enabled,
+  }));
+
+  const saveDraft = async () => {
+    setSaving(true);
+    const result = await saveAgentDraftAction(agent.id, buildInput(), toolPayload, [...linkedDocs]);
+    setSaving(false);
+    if (!result.ok) {
+      toast.error(result.message);
+      return;
+    }
+    setDirty(false);
+    toast.success(result.message);
+    router.refresh();
+  };
+
+  const publish = async () => {
+    setPublishing(true);
+    const result = await publishAgentAction(
+      agent.id,
+      buildInput(),
+      versionNote,
+      toolPayload,
+      [...linkedDocs],
+    );
+    setPublishing(false);
+    if (!result.ok) {
+      toast.error(result.message);
+      return;
+    }
+    setDirty(false);
+    setPublishOpen(false);
+    setVersionNote("");
+    setActiveVersionId(result.versionId);
+    toast.success(result.message);
+    router.refresh();
+  };
+
+  const rollback = async (versionId: string, version: number) => {
+    const result = await rollbackAgentAction(agent.id, versionId);
+    if (!result.ok) {
+      toast.error(result.message);
+      return;
+    }
+    setActiveVersionId(versionId);
+    toast.success(result.message);
+    // The snapshot restored different form values; reload so the editor
+    // shows exactly what was rolled back.
+    window.setTimeout(() => window.location.reload(), 400);
+  };
+
+  const saveKeys = async () => {
+    setKeysSaving(true);
+    const result = await saveProviderKeysAction(keyValues);
+    setKeysSaving(false);
+    if (!result.ok) {
+      toast.error(result.message);
+      return;
+    }
+    setSavedKeys((prev) => ({
+      groq: keyValues.groq ? keyValues.groq.slice(-4) : prev.groq,
+      soniox: keyValues.soniox ? keyValues.soniox.slice(-4) : prev.soniox,
+      cartesia: keyValues.cartesia ? keyValues.cartesia.slice(-4) : prev.cartesia,
+    }));
+    setKeyValues({ groq: "", soniox: "", cartesia: "" });
+    toast.success(result.message);
+    router.refresh();
+  };
+
+  const previewVoice = async () => {
+    setPreviewing(true);
+    try {
+      const response = await fetch("/api/voice/preview", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          voice: form.voice,
+          speed: Number(form.speed) || 1,
+          emotion: form.emotion,
+        }),
+      });
+      if (!response.ok) {
+        const detail = (await response.json().catch(() => ({}))) as { error?: string };
+        toast.error(detail.error ?? "Voice preview failed.");
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+    } catch {
+      toast.error("Could not play the preview.");
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
   const enabledTools = toolState.filter((tool) => tool.enabled).length;
+  const routedNumbers = phoneNumbers.filter((number) => number.agentId === agent.id);
+  const checks = [
+    { label: "System prompt is not empty", ok: form.prompt.trim().length > 20 },
+    { label: "Disclosure text present", ok: form.disclosure.trim().length > 10 },
+    { label: "Voice selected", ok: Boolean(form.voice) },
+  ];
+  const readyToPublish = checks.every((check) => check.ok);
+  const keysMissing = !savedKeys.groq || !savedKeys.cartesia;
 
   return (
     <div className="grid gap-4 xl:grid-cols-3">
@@ -128,11 +398,20 @@ Disclosure (spoken first): ${form.disclosure}`;
           <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-[12px] text-warning-foreground">
             <span className="size-1.5 rounded-full bg-warning" />
             Unsaved changes
-            <Button variant="ghost" size="xs" className="ml-auto" onClick={() => { setDirty(false); toast.success("Changes discarded"); }}>
+            <Button
+              variant="ghost"
+              size="xs"
+              className="ml-auto"
+              onClick={() => {
+                setDirty(false);
+                toast.success("Changes discarded");
+                window.location.reload();
+              }}
+            >
               <Undo2 /> Discard
             </Button>
-            <Button size="xs" onClick={() => { setDirty(false); toast.success("Draft saved"); }}>
-              Save draft
+            <Button size="xs" onClick={saveDraft} disabled={saving}>
+              {saving ? <Loader2 className="animate-spin" /> : <Save />} Save draft
             </Button>
           </div>
         ) : null}
@@ -152,11 +431,21 @@ Disclosure (spoken first): ${form.disclosure}`;
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label htmlFor="agent-name">Name</Label>
-                    <Input id="agent-name" value={form.name} onChange={(event) => set("name", event.target.value)} />
+                    <Input
+                      id="agent-name"
+                      value={form.name}
+                      onChange={(event) => set("name", event.target.value)}
+                    />
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="agent-lang">Language</Label>
-                    <Select value={form.language} onValueChange={(value) => set("language", value)}>
+                    <Select
+                      value={form.language}
+                      onValueChange={(value) => {
+                        set("language", value);
+                        set("sttLanguage", value.split("-")[0]);
+                      }}
+                    >
                       <SelectTrigger id="agent-lang">
                         <SelectValue />
                       </SelectTrigger>
@@ -189,7 +478,9 @@ Disclosure (spoken first): ${form.disclosure}`;
                     onChange={(event) => set("firstMessage", event.target.value)}
                     className="min-h-[86px] font-telugu text-[13px] leading-[1.8]"
                   />
-                  <FieldHint>Spoken exactly as written. Keep it short — it is read aloud before the caller replies.</FieldHint>
+                  <FieldHint>
+                    Spoken exactly as written. Keep it short — it is read aloud before the caller replies.
+                  </FieldHint>
                 </div>
 
                 <div className="space-y-1.5">
@@ -206,17 +497,59 @@ Disclosure (spoken first): ${form.disclosure}`;
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label>Variables</Label>
+                  <div className="flex items-center justify-between">
+                    <Label>Variables</Label>
+                    <Button variant="outline" size="xs" onClick={addVariable} disabled={!canWrite}>
+                      <Plus /> Add variable
+                    </Button>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Use <code className="rounded bg-surface-muted px-1 font-mono text-[10.5px]">{`{{name}}`}</code>{" "}
+                    in the prompt or first message. Values come from the lead, the campaign, or the sample below.
+                  </p>
                   <div className="overflow-hidden rounded-md border border-border">
-                    {agent.variables.map((variable) => (
-                      <div key={variable.name} className="flex items-center gap-2 border-b border-border px-2.5 py-1.5 last:border-b-0">
-                        <code className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[10.5px]">{`{{${variable.name}}}`}</code>
-                        <span className="text-[11.5px] text-muted-foreground">{variable.label}</span>
-                        <span className="ml-auto font-mono text-[10px] text-subtle-foreground">{variable.source}</span>
+                    {form.variables.map((variable, index) => (
+                      <div
+                        key={index}
+                        className="grid gap-2 border-b border-border px-2.5 py-2 last:border-b-0 sm:grid-cols-[1fr_1fr_1fr_auto]"
+                      >
+                        <Input
+                          value={variable.name}
+                          onChange={(event) => updateVariable(index, "name", event.target.value)}
+                          onFocus={(event) => event.currentTarget.select()}
+                          placeholder="lead_name"
+                          className="font-mono text-[11.5px]"
+                          aria-label="Variable name"
+                        />
+                        <Input
+                          value={variable.label}
+                          onChange={(event) => updateVariable(index, "label", event.target.value)}
+                          placeholder="Caller name"
+                          className="text-[11.5px]"
+                          aria-label="Variable label"
+                        />
+                        <Input
+                          value={variable.sample}
+                          onChange={(event) => updateVariable(index, "sample", event.target.value)}
+                          placeholder="Sample value"
+                          className="text-[11.5px]"
+                          aria-label="Sample value"
+                        />
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => removeVariable(index)}
+                          disabled={!canWrite}
+                          aria-label={`Remove ${variable.name}`}
+                        >
+                          <Trash2 />
+                        </Button>
                       </div>
                     ))}
-                    {agent.variables.length === 0 ? (
-                      <p className="px-2.5 py-3 text-[11.5px] text-muted-foreground">No variables configured.</p>
+                    {form.variables.length === 0 ? (
+                      <p className="px-2.5 py-3 text-[11.5px] text-muted-foreground">
+                        No variables configured. Add one to personalise the prompt.
+                      </p>
                     ) : null}
                   </div>
                 </div>
@@ -230,7 +563,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                 <CardHeader>
                   <p className="text-[13px] font-semibold">System prompt</p>
                   <p className="text-[11.5px] text-muted-foreground">
-                    Use {`{{variable}}`} placeholders for lead data.
+                    Sent on every turn. Use {`{{variable}}`} placeholders for lead data.
                   </p>
                 </CardHeader>
                 <CardContent>
@@ -248,7 +581,9 @@ Disclosure (spoken first): ${form.disclosure}`;
               <Card>
                 <CardHeader>
                   <p className="text-[13px] font-semibold">Assembled preview</p>
-                  <p className="text-[11.5px] text-muted-foreground">With a sample lead, exactly as the model receives it.</p>
+                  <p className="text-[11.5px] text-muted-foreground">
+                    With your sample values, exactly as the model receives it.
+                  </p>
                 </CardHeader>
                 <CardContent>
                   <pre className="scrollbar-thin max-h-[380px] overflow-auto rounded-md bg-surface-muted/60 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap">
@@ -288,8 +623,13 @@ Disclosure (spoken first): ${form.disclosure}`;
                     </Select>
                   </div>
                   <div className="space-y-1.5">
-                    <Label>Language</Label>
-                    <Input value={agent.stt.language} readOnly className="bg-surface-muted/50" />
+                    <Label>STT language</Label>
+                    <Input
+                      value={form.sttLanguage}
+                      onChange={(event) => set("sttLanguage", event.target.value)}
+                      className="font-mono text-[11.5px]"
+                    />
+                    <FieldHint>Two-letter code, e.g. te.</FieldHint>
                   </div>
                 </div>
 
@@ -316,6 +656,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                       className="tabular"
                       inputMode="decimal"
                     />
+                    <FieldHint>0 = focused, 1 = creative. Applied on the next call.</FieldHint>
                   </div>
                   <div className="space-y-1.5">
                     <Label>Max tokens</Label>
@@ -325,12 +666,13 @@ Disclosure (spoken first): ${form.disclosure}`;
                       className="tabular"
                       inputMode="numeric"
                     />
+                    <FieldHint>Maximum length of one spoken reply.</FieldHint>
                   </div>
                 </div>
 
                 <Separator />
 
-                <div className="grid gap-3 sm:grid-cols-3">
+                <div className="grid gap-3 sm:grid-cols-4">
                   <div className="space-y-1.5">
                     <Label>Text to speech</Label>
                     <Select value={form.ttsProvider} onValueChange={(value) => set("ttsProvider", value)}>
@@ -342,21 +684,26 @@ Disclosure (spoken first): ${form.disclosure}`;
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-1.5">
-                    <Label>Voice</Label>
-                    <Select value={form.voice} onValueChange={(value) => set("voice", value)}>
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="a395c9a3-db64-4afb-b0e7-f8e03859d012">
-                          Telugu — Meera (current)
-                        </SelectItem>
-                        <SelectItem value="26bfa541-7cb2-49b2-a2a2-c07cfec33e9d">
-                          Telugu — Default
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label htmlFor="voice-id">Cartesia voice ID</Label>
+                    <Input
+                      id="voice-id"
+                      list="cartesia-voice-options"
+                      value={form.voice}
+                      onChange={(event) => set("voice", event.target.value)}
+                      placeholder="Paste any Cartesia voice UUID"
+                      className="font-mono text-[11.5px]"
+                    />
+                    <datalist id="cartesia-voice-options">
+                      {VOICE_SUGGESTIONS.map((voice) => (
+                        <option key={voice.id} value={voice.id}>
+                          {voice.label}
+                        </option>
+                      ))}
+                    </datalist>
+                    <FieldHint>
+                      Paste the voice ID from Cartesia. It is passed straight to the TTS plugin.
+                    </FieldHint>
                   </div>
                   <div className="space-y-1.5">
                     <Label>Speaking speed</Label>
@@ -368,13 +715,91 @@ Disclosure (spoken first): ${form.disclosure}`;
                     />
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => toast.success("Playing voice sample")}>
-                    <Mic /> Preview voice
-                  </Button>
-                  <span className="text-[11px] text-muted-foreground">
-                    Sounds like: “నమస్కారం, నేను ప్రియా మాట్లాడుతున్నాను.”
-                  </span>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label>Emotion (optional)</Label>
+                    <Input
+                      value={form.emotion}
+                      onChange={(event) => set("emotion", event.target.value)}
+                      placeholder="e.g. calm, cheerful"
+                    />
+                    <FieldHint>Leave empty to use the provider default.</FieldHint>
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <Button variant="outline" size="sm" onClick={previewVoice} disabled={previewing}>
+                      {previewing ? <Loader2 className="animate-spin" /> : <Volume2 />} Preview voice
+                    </Button>
+                    <span className="pb-1 text-[11px] text-muted-foreground">
+                      “నమస్కారం, నేను ప్రియా మాట్లాడుతున్నాను.”
+                    </span>
+                  </div>
+                </div>
+
+                <Separator />
+
+                <div className="space-y-3 rounded-md border border-border p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                        <KeyRound className="size-3.5" /> Provider API keys
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Stored once per organisation and sent to the agent over its authenticated config call.
+                      </p>
+                    </div>
+                    <Button variant="ghost" size="xs" asChild>
+                      <Link href="/settings/providers">Open settings</Link>
+                    </Button>
+                  </div>
+
+                  {(
+                    [
+                      { key: "groq" as const, label: "Groq API key", hint: "LLM + Whisper", placeholder: "gsk_…" },
+                      { key: "soniox" as const, label: "Soniox API key", hint: "Telugu STT", placeholder: "…" },
+                      { key: "cartesia" as const, label: "Cartesia API key", hint: "Telugu TTS", placeholder: "sk_car_…" },
+                    ]
+                  ).map((field) => (
+                    <div key={field.key} className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label htmlFor={`agent-key-${field.key}`}>{field.label}</Label>
+                        {savedKeys[field.key] ? (
+                          <Badge tone="success" size="sm">
+                            saved ••••{savedKeys[field.key]}
+                          </Badge>
+                        ) : (
+                          <Badge tone="muted" size="sm">
+                            using .env
+                          </Badge>
+                        )}
+                      </div>
+                      <Input
+                        id={`agent-key-${field.key}`}
+                        type="password"
+                        autoComplete="off"
+                        value={keyValues[field.key]}
+                        onChange={(event) =>
+                          setKeyValues((prev) => ({ ...prev, [field.key]: event.target.value }))
+                        }
+                        placeholder={
+                          savedKeys[field.key]
+                            ? `••••${savedKeys[field.key]} (saved)`
+                            : field.placeholder
+                        }
+                        className="font-mono text-[12px]"
+                      />
+                      <FieldHint>{field.hint}. Leave empty to keep the current key.</FieldHint>
+                    </div>
+                  ))}
+
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[10.5px] text-muted-foreground">
+                      Keys take effect on the next call.
+                    </span>
+                    <Button size="sm" onClick={saveKeys} disabled={keysSaving || !canWrite}>
+                      {keysSaving ? <Loader2 className="animate-spin" /> : <Save />} Save keys
+                    </Button>
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -386,7 +811,12 @@ Disclosure (spoken first): ${form.disclosure}`;
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label>Turn detection sensitivity</Label>
-                    <Select value={form.turnSensitivity} onValueChange={(value) => set("turnSensitivity", value as typeof form.turnSensitivity)}>
+                    <Select
+                      value={form.turnSensitivity}
+                      onValueChange={(value) =>
+                        set("turnSensitivity", value as typeof form.turnSensitivity)
+                      }
+                    >
                       <SelectTrigger>
                         <SelectValue />
                       </SelectTrigger>
@@ -409,10 +839,26 @@ Disclosure (spoken first): ${form.disclosure}`;
                 </div>
 
                 {[
-                  { key: "interruption" as const, label: "Allow interruptions (barge-in)", hint: "The caller can cut the agent off mid-sentence." },
-                  { key: "voicemail" as const, label: "Detect voicemail", hint: "Leave a short message instead of talking to a machine." },
+                  {
+                    key: "interruption" as const,
+                    label: "Allow interruptions (barge-in)",
+                    hint: "The caller can cut the agent off mid-sentence.",
+                  },
+                  {
+                    key: "voicemail" as const,
+                    label: "Detect voicemail",
+                    hint: "Stored for the dialer; LiveKit answering-machine detection is not enabled yet.",
+                  },
+                  {
+                    key: "recordingEnabled" as const,
+                    label: "Record calls",
+                    hint: "Stored for the recording pipeline. Audio starts only after LiveKit Egress is configured.",
+                  },
                 ].map((item) => (
-                  <label key={item.key} className="flex items-start justify-between gap-4 rounded-md border border-border p-3">
+                  <label
+                    key={item.key}
+                    className="flex items-start justify-between gap-4 rounded-md border border-border p-3"
+                  >
                     <span>
                       <span className="block text-[12.5px] font-medium">{item.label}</span>
                       <span className="block text-[11px] text-muted-foreground">{item.hint}</span>
@@ -430,6 +876,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                       className="tabular"
                       inputMode="numeric"
                     />
+                    <FieldHint>How long the agent waits before the caller is marked away.</FieldHint>
                   </div>
                   <div className="space-y-1.5">
                     <Label>What to say after silence</Label>
@@ -462,10 +909,10 @@ Disclosure (spoken first): ${form.disclosure}`;
                 <div>
                   <p className="text-[13px] font-semibold">Tools</p>
                   <p className="text-[11.5px] text-muted-foreground">
-                    {enabledTools} of {toolState.length} enabled. Tools must return short, speakable results.
+                    {enabledTools} of {TOOL_CATALOG.length} enabled. Tools must return short, speakable results.
                   </p>
                 </div>
-                <Button variant="outline" size="sm">
+                <Button variant="outline" size="sm" disabled>
                   <Plus /> Custom tool
                 </Button>
               </CardHeader>
@@ -478,14 +925,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                       <Switch
                         checked={enabled}
                         disabled={!canWrite}
-                        onCheckedChange={(value) => {
-                          setToolState((prev) =>
-                            prev.map((item) =>
-                              item.tool_key === catalog.key ? { ...item, enabled: value } : item,
-                            ),
-                          );
-                          setDirty(true);
-                        }}
+                        onCheckedChange={(value) => toggleTool(catalog.key, value)}
                         aria-label={`Toggle ${catalog.name}`}
                       />
                       <div className="min-w-0 flex-1">
@@ -563,6 +1003,11 @@ Disclosure (spoken first): ${form.disclosure}`;
                     </label>
                   );
                 })}
+                {documents.length === 0 ? (
+                  <p className="px-1 py-2 text-[11.5px] text-muted-foreground">
+                    No documents yet. Upload one from the Knowledge page.
+                  </p>
+                ) : null}
               </CardContent>
             </Card>
           </TabsContent>
@@ -576,25 +1021,46 @@ Disclosure (spoken first): ${form.disclosure}`;
                 <CardContent className="space-y-3">
                   <div className="space-y-1.5">
                     <Label>LiveKit URL</Label>
-                    <Input value="wss://srivaastu.livekit.cloud" readOnly className="bg-surface-muted/50 font-mono text-[11.5px]" />
+                    <Input
+                      value={livekitUrl || "Not set"}
+                      readOnly
+                      className="bg-surface-muted/50 font-mono text-[11.5px]"
+                    />
+                    {!livekitUrl ? (
+                      <FieldHint>
+                        Add it under{" "}
+                        <Link href="/settings/providers" className="text-primary underline">
+                          Settings → Provider keys
+                        </Link>
+                        .
+                      </FieldHint>
+                    ) : null}
                   </div>
                   <div className="space-y-1.5">
-                    <Label>Agent name</Label>
-                    <Input value={agent.livekit_agent_name ?? "not registered"} readOnly className="bg-surface-muted/50 font-mono text-[11.5px]" />
+                    <Label>Agent dispatch</Label>
+                    <Input
+                      value={agent.livekit_agent_name ?? "auto-dispatch (default worker)"}
+                      readOnly
+                      className="bg-surface-muted/50 font-mono text-[11.5px]"
+                    />
                   </div>
                   <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-                    <span className="text-[11.5px] text-muted-foreground">Health</span>
+                    <span className="text-[11.5px] text-muted-foreground">Last config request</span>
                     <div className="flex items-center gap-2">
-                      <Badge tone="success" size="sm">
-                        online
+                      <Badge tone={agent.last_heartbeat_at ? "success" : "muted"} size="sm">
+                        {agent.last_heartbeat_at ? "seen" : "no heartbeat"}
                       </Badge>
                       <span className="tabular text-[10.5px] text-muted-foreground">
-                        heartbeat {relativeTime(agent.last_heartbeat_at ?? new Date())}
+                        {agent.last_heartbeat_at ? relativeTime(agent.last_heartbeat_at) : "start a test call"}
                       </span>
                     </div>
                   </div>
-                  <Button variant="outline" size="sm" onClick={() => toast.success("Health check passed in 84 ms")}>
-                    <Sparkles /> Run health check
+                  <p className="text-[11px] text-muted-foreground">
+                    The worker joins any room it is dispatched to. The room metadata tells it which agent
+                    to load, so a new agent does not need a separate deployment.
+                  </p>
+                  <Button variant="outline" size="sm" onClick={() => setTestOpen(true)}>
+                    <FlaskConical /> Start test call
                   </Button>
                 </CardContent>
               </Card>
@@ -604,14 +1070,29 @@ Disclosure (spoken first): ${form.disclosure}`;
                   <p className="text-[13px] font-semibold">Phone numbers routed here</p>
                 </CardHeader>
                 <CardContent className="space-y-1.5">
-                  {["+918008765432 · Inbound enquiries", "+918065432100 · Vijayawada"].map((number) => (
-                    <div key={number} className="flex items-center justify-between rounded-md border border-border px-2.5 py-2">
-                      <span className="tabular text-[11.5px]">{number}</span>
+                  {routedNumbers.map((number) => (
+                    <div
+                      key={number.id}
+                      className="flex items-center justify-between rounded-md border border-border px-2.5 py-2"
+                    >
+                      <span className="tabular text-[11.5px]">
+                        {number.e164}
+                        {number.label ? ` · ${number.label}` : ""}
+                      </span>
                       <Badge tone="success" size="sm">
                         routed
                       </Badge>
                     </div>
                   ))}
+                  {routedNumbers.length === 0 ? (
+                    <p className="px-1 py-2 text-[11.5px] text-muted-foreground">
+                      No numbers routed yet. Add one under{" "}
+                      <Link href="/settings/numbers" className="text-primary underline">
+                        Settings → Numbers
+                      </Link>
+                      .
+                    </p>
+                  ) : null}
                 </CardContent>
               </Card>
             </div>
@@ -623,16 +1104,19 @@ Disclosure (spoken first): ${form.disclosure}`;
                 <div>
                   <p className="text-[13px] font-semibold">Published versions</p>
                   <p className="text-[11.5px] text-muted-foreground">
-                    Live campaigns keep their pinned version until you change them.
+                    Publishing snapshots these settings so you can roll back. New calls use the latest saved configuration.
                   </p>
                 </div>
-                <Button size="sm" onClick={() => setPublishOpen(true)}>
+                <Button size="sm" onClick={() => setPublishOpen(true)} disabled={!canWrite}>
                   <Upload /> Publish new version
                 </Button>
               </CardHeader>
               <CardContent className="space-y-1.5">
                 {versions.map((version) => (
-                  <div key={version.id} className="flex items-start gap-3 rounded-md border border-border p-2.5">
+                  <div
+                    key={version.id}
+                    className="flex items-start gap-3 rounded-md border border-border p-2.5"
+                  >
                     <span className="grid size-7 shrink-0 place-items-center rounded-md bg-surface-muted text-[10.5px] font-semibold">
                       v{version.version}
                     </span>
@@ -642,7 +1126,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                         {formatDateTime(version.published_at)}
                       </p>
                     </div>
-                    {version.version === agent.published_version ? (
+                    {version.id === activeVersionId ? (
                       <Badge tone="success" size="sm">
                         live
                       </Badge>
@@ -650,13 +1134,19 @@ Disclosure (spoken first): ${form.disclosure}`;
                       <Button
                         variant="ghost"
                         size="xs"
-                        onClick={() => toast.success(`Rolled back to v${version.version}`)}
+                        onClick={() => rollback(version.id, version.version)}
+                        disabled={!canWrite}
                       >
                         Rollback
                       </Button>
                     )}
                   </div>
                 ))}
+                {versions.length === 0 ? (
+                  <p className="px-1 py-2 text-[11.5px] text-muted-foreground">
+                    Nothing published yet. Publish to create version 1.
+                  </p>
+                ) : null}
               </CardContent>
             </Card>
           </TabsContent>
@@ -666,13 +1156,18 @@ Disclosure (spoken first): ${form.disclosure}`;
               <CardHeader>
                 <p className="text-[13px] font-semibold">Browser test call</p>
                 <p className="text-[11.5px] text-muted-foreground">
-                  Runs through LiveKit with a sample lead. Test calls are excluded from reports.
+                  Runs through LiveKit with this agent&apos;s saved settings. Test calls are excluded from
+                  reports.
                 </p>
               </CardHeader>
               <CardContent className="space-y-3">
                 <div className="space-y-1.5">
                   <Label htmlFor="test-lead">Lead variables</Label>
-                  <Input id="test-lead" value={testLead} onChange={(event) => setTestLead(event.target.value)} />
+                  <Input
+                    id="test-lead"
+                    value={testLead}
+                    onChange={(event) => setTestLead(event.target.value)}
+                  />
                 </div>
                 <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border py-10">
                   <div className="grid size-12 place-items-center rounded-full bg-primary text-primary-foreground">
@@ -680,7 +1175,8 @@ Disclosure (spoken first): ${form.disclosure}`;
                   </div>
                   <p className="mt-3 text-[12.5px] font-medium">Start a test conversation</p>
                   <p className="mt-0.5 max-w-xs text-center text-[11px] text-muted-foreground">
-                    The browser joins a LiveKit room, the agent speaks first, and the live transcript appears below.
+                    The browser joins a LiveKit room, the agent speaks first, and the live transcript
+                    appears below.
                   </p>
                   <Button className="mt-3" size="sm" onClick={() => setTestOpen(true)}>
                     <Mic /> Start test call
@@ -693,8 +1189,8 @@ Disclosure (spoken first): ${form.disclosure}`;
 
         {canWrite ? (
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            <Button variant="outline" onClick={() => { setDirty(false); toast.success("Draft saved"); }}>
-              <Save /> Save draft
+            <Button variant="outline" onClick={saveDraft} disabled={saving}>
+              {saving ? <Loader2 className="animate-spin" /> : <Save />} Save draft
             </Button>
             <Button className="ml-auto" onClick={() => setPublishOpen(true)}>
               <Upload /> Publish
@@ -749,15 +1245,21 @@ Disclosure (spoken first): ${form.disclosure}`;
           <CardContent className="space-y-1.5 text-[11.5px]">
             <p className="flex justify-between">
               <span className="text-muted-foreground">STT</span>
-              <span className="font-medium">{form.sttProvider} {form.sttModel}</span>
+              <span className="font-medium">
+                {form.sttProvider} {form.sttModel}
+              </span>
             </p>
             <p className="flex justify-between">
               <span className="text-muted-foreground">LLM</span>
               <span className="truncate pl-2 font-medium">{form.llmModel}</span>
             </p>
             <p className="flex justify-between">
+              <span className="text-muted-foreground">Temperature</span>
+              <span className="font-medium">{form.temperature}</span>
+            </p>
+            <p className="flex justify-between">
               <span className="text-muted-foreground">TTS</span>
-              <span className="font-medium">{form.voice}</span>
+              <span className="truncate pl-2 font-mono text-[10.5px] font-medium">{form.voice}</span>
             </p>
             <p className="flex justify-between">
               <span className="text-muted-foreground">Barge-in</span>
@@ -768,11 +1270,12 @@ Disclosure (spoken first): ${form.disclosure}`;
 
         {dirty ? (
           <Alert tone="warning" title="Unsaved changes">
-            Publish creates a new version. Live campaigns keep their current version until you switch them.
+            Publish snapshots these settings. Until you save, new calls keep using the last saved
+            configuration.
           </Alert>
         ) : (
           <Alert tone="info" title="Safe to experiment">
-            Edits are drafts. Nothing reaches a live call until you publish.
+            Save a draft to apply changes to the next call. Publish when you want a rollback point.
           </Alert>
         )}
       </aside>
@@ -783,23 +1286,24 @@ Disclosure (spoken first): ${form.disclosure}`;
           <DialogHeader>
             <DialogTitle>Publish version {(agent.published_version ?? 0) + 1}?</DialogTitle>
             <DialogDescription>
-              Pre-flight checks run first: prompt is not empty, disclosure present, voice selected, connection healthy.
+              Pre-flight checks run first. The new version is stored as a snapshot so you can roll back.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <div className="rounded-md border border-border p-2.5">
-              {[
-                { label: "System prompt is not empty", ok: form.prompt.trim().length > 20 },
-                { label: "Disclosure text present", ok: form.disclosure.trim().length > 10 },
-                { label: "Voice selected", ok: Boolean(form.voice) },
-                { label: "LiveKit agent connected", ok: Boolean(agent.livekit_agent_name) },
-              ].map((check) => (
+              {checks.map((check) => (
                 <p key={check.label} className="flex items-center gap-1.5 py-0.5 text-[11.5px]">
                   <Check className={cn("size-3.5", check.ok ? "text-success" : "text-danger")} />
                   {check.label}
                 </p>
               ))}
             </div>
+            {keysMissing ? (
+              <Alert tone="warning" title="Provider keys not saved in the dashboard">
+                The worker will fall back to its own .env keys. Save Groq, Soniox and Cartesia keys
+                under Voice pipeline if you want this agent to use dashboard-managed keys.
+              </Alert>
+            ) : null}
             <div className="space-y-1.5">
               <Label htmlFor="version-note">Version note</Label>
               <Input
@@ -814,15 +1318,8 @@ Disclosure (spoken first): ${form.disclosure}`;
             <Button variant="outline" onClick={() => setPublishOpen(false)}>
               Cancel
             </Button>
-            <Button
-              onClick={() => {
-                toast.success("Published. New calls use this version immediately.");
-                setPublishOpen(false);
-                setDirty(false);
-                setVersionNote("");
-              }}
-            >
-              <Upload /> Publish
+            <Button onClick={publish} disabled={!readyToPublish || publishing}>
+              {publishing ? <Loader2 className="animate-spin" /> : <Upload />} Publish
             </Button>
           </DialogFooter>
         </DialogContent>

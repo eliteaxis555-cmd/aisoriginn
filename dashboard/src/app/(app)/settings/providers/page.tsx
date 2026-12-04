@@ -17,7 +17,7 @@ export default async function ProvidersSettingsPage() {
     cartesia: secretLast4(keys.cartesia),
     livekitApiKey: secretLast4(keys.livekit_api_key),
     livekitApiSecret: secretLast4(keys.livekit_api_secret),
-    livekitUrl: (settings.livekit_url as string | undefined) ?? "",
+    livekitUrl: (settings.livekit_url as string | undefined) ?? process.env.LIVEKIT_URL ?? "",
   };
 
   return <ProviderKeysForm status={status} />;

@@ -705,8 +705,28 @@ export async function listAgents(): Promise<Agent[]> {
 
   const { createSupabaseServerClient } = await import("@/lib/supabase/server");
   const sb = await createSupabaseServerClient();
-  const { data } = await sb.from("agents").select("*").eq("org_id", org.id).is("deleted_at", null).order("created_at");
-  return (data ?? []) as Agent[];
+  const [{ data }, { data: versionRows }] = await Promise.all([
+    sb.from("agents").select("*").eq("org_id", org.id).is("deleted_at", null).order("created_at"),
+    sb
+      .from("agent_versions")
+      .select("id, agent_id, version")
+      .eq("org_id", org.id)
+      .order("version", { ascending: false }),
+  ]);
+  const versionNumberById = new Map<string, number>();
+  const latestByAgent = new Map<string, number>();
+  for (const row of (versionRows ?? []) as Array<{ id: string; agent_id: string; version: number }>) {
+    versionNumberById.set(row.id, row.version);
+    if (!latestByAgent.has(row.agent_id)) latestByAgent.set(row.agent_id, row.version);
+  }
+
+  return ((data ?? []) as Agent[]).map((agent) => ({
+    ...agent,
+    published_version:
+      (agent.active_version_id ? versionNumberById.get(agent.active_version_id) : undefined) ??
+      latestByAgent.get(agent.id) ??
+      null,
+  }));
 }
 
 export async function getAgent(id: string) {
@@ -740,9 +760,16 @@ export async function getAgent(id: string) {
 
   if (!agent) return null;
   const linkedIds = new Set(((links ?? []) as Array<{ document_id: string }>).map((row) => row.document_id));
+  const versionRows = (versions ?? []) as AgentVersion[];
+  const activeVersion = agent.active_version_id
+    ? versionRows.find((version) => version.id === agent.active_version_id)
+    : undefined;
   return {
-    agent: agent as Agent,
-    versions: (versions ?? []) as AgentVersion[],
+    agent: {
+      ...(agent as Agent),
+      published_version: activeVersion?.version ?? versionRows[0]?.version ?? null,
+    },
+    versions: versionRows,
     tools: (tools ?? []) as AgentTool[],
     documents: ((documents ?? []) as KbDocument[]).map((doc) => ({ ...doc, linked: linkedIds.has(doc.id) })),
   };
