@@ -40,6 +40,8 @@ class ExtractionOutcome:
 
     @property
     def has_facts(self) -> bool:
+        if self.result.custom_fields:
+            return True
         return any(
             getattr(self.result, field, None) is not None
             for field in (

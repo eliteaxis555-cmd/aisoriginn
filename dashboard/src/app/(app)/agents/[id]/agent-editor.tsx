@@ -20,7 +20,14 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import type { Agent, AgentTool, AgentVariable, AgentVersion, KbDocument } from "@/lib/types";
+import type {
+  Agent,
+  AgentTool,
+  AgentVariable,
+  AgentVersion,
+  KbDocument,
+  QualificationField,
+} from "@/lib/types";
 import { AGENT_STATUS, TOOL_CATALOG } from "@/lib/constants";
 import { cn, initials } from "@/lib/utils";
 import { formatDateTime, relativeTime } from "@/lib/format";
@@ -134,6 +141,7 @@ export function AgentEditor({
     maxCallSeconds: String(agent.max_call_seconds ?? 600),
     endPhrases: (agent.behavior?.end_call_phrases ?? []).join(", "),
     recordingEnabled: agent.recording_enabled ?? true,
+    qualificationFields: (agent.behavior?.qualification_fields ?? []) as QualificationField[],
   });
   const [toolState, setToolState] = React.useState<AgentTool[]>(tools);
   const [linkedDocs, setLinkedDocs] = React.useState(
@@ -189,6 +197,84 @@ export function AgentEditor({
       variables: prev.variables.filter((_, position) => position !== index),
     }));
     setDirty(true);
+  };
+
+  const updateQualificationField = (
+    index: number,
+    key: keyof QualificationField,
+    value: string | boolean,
+  ) => {
+    setForm((prev) => {
+      const qualificationFields = prev.qualificationFields.map((field, position) =>
+        position === index ? { ...field, [key]: value } : field,
+      );
+      return { ...prev, qualificationFields };
+    });
+    setDirty(true);
+  };
+
+  const addQualificationField = () => {
+    setForm((prev) => ({
+      ...prev,
+      qualificationFields: [
+        ...prev.qualificationFields,
+        { key: "", label: "", question: "", type: "text", required: true },
+      ],
+    }));
+    setDirty(true);
+  };
+
+  const removeQualificationField = (index: number) => {
+    setForm((prev) => ({
+      ...prev,
+      qualificationFields: prev.qualificationFields.filter((_, position) => position !== index),
+    }));
+    setDirty(true);
+  };
+
+  const applyAdmissionsFields = () => {
+    setForm((prev) => ({
+      ...prev,
+      qualificationFields: [
+        {
+          key: "class_grade",
+          label: "Class / Grade",
+          question: "",
+          type: "text",
+          required: true,
+        },
+        {
+          key: "syllabus",
+          label: "Preferred syllabus",
+          question: "",
+          type: "text",
+          required: true,
+        },
+        {
+          key: "branch",
+          label: "Preferred branch / location",
+          question: "",
+          type: "text",
+          required: true,
+        },
+        {
+          key: "visit_timeline",
+          label: "Campus visit timeline",
+          question: "",
+          type: "text",
+          required: true,
+        },
+        {
+          key: "consent",
+          label: "Consent to counselor callback",
+          question: "",
+          type: "boolean",
+          required: true,
+        },
+      ],
+    }));
+    setDirty(true);
+    toast.success("Admissions fields added");
   };
 
   const toggleTool = (key: string, enabled: boolean) => {
@@ -277,6 +363,7 @@ Disclosure (spoken first): ${form.disclosure}`;
         .filter(Boolean),
       transfer_enabled: Boolean(agent.behavior.transfer_enabled),
     },
+    qualificationFields: form.qualificationFields,
     maxCallSeconds: Number(form.maxCallSeconds),
     recordingEnabled: form.recordingEnabled,
   });
@@ -901,6 +988,117 @@ Disclosure (spoken first): ${form.disclosure}`;
                     className="font-telugu"
                   />
                   <FieldHint>Separate phrases with commas.</FieldHint>
+                </div>
+
+                <div className="space-y-3 rounded-md border border-border p-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-[12.5px] font-semibold">Qualification fields</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Leave empty for the built-in real-estate flow (location, budget, property
+                        type, BHK, timeline, consent). Add fields to replace it for this agent —
+                        e.g. class_grade, syllabus, branch, visit_timeline.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={applyAdmissionsFields}
+                        disabled={!canWrite}
+                      >
+                        Admissions example
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={addQualificationField}
+                        disabled={!canWrite}
+                      >
+                        <Plus /> Add field
+                      </Button>
+                    </div>
+                  </div>
+
+                  {form.qualificationFields.length === 0 ? (
+                    <p className="text-[11.5px] text-muted-foreground">
+                      Using the built-in real-estate fields.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {form.qualificationFields.map((field, index) => (
+                        <div
+                          key={index}
+                          className="space-y-2 rounded-md border border-border p-2.5"
+                        >
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <Input
+                              value={field.key}
+                              onChange={(event) =>
+                                updateQualificationField(index, "key", event.target.value)
+                              }
+                              placeholder="class_grade"
+                              aria-label="Field key"
+                              className="font-mono text-[11.5px]"
+                            />
+                            <Input
+                              value={field.label}
+                              onChange={(event) =>
+                                updateQualificationField(index, "label", event.target.value)
+                              }
+                              placeholder="Class / Grade"
+                              aria-label="Field label"
+                              className="text-[11.5px]"
+                            />
+                          </div>
+                          <div className="grid gap-2 sm:grid-cols-[1fr_auto_auto]">
+                            <Input
+                              value={field.question}
+                              onChange={(event) =>
+                                updateQualificationField(index, "question", event.target.value)
+                              }
+                              placeholder="Optional fixed Telugu question (leave empty to let the model phrase it)"
+                              aria-label="Field question"
+                              className="font-telugu text-[11.5px]"
+                            />
+                            <Select
+                              value={field.type}
+                              onValueChange={(value) =>
+                                updateQualificationField(index, "type", value)
+                              }
+                            >
+                              <SelectTrigger className="w-[110px]">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="text">Text</SelectItem>
+                                <SelectItem value="number">Number</SelectItem>
+                                <SelectItem value="boolean">Yes / No</SelectItem>
+                              </SelectContent>
+                            </Select>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => removeQualificationField(index)}
+                              disabled={!canWrite}
+                              aria-label={`Remove ${field.key}`}
+                            >
+                              <Trash2 />
+                            </Button>
+                          </div>
+                          <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                            <Switch
+                              checked={field.required}
+                              onCheckedChange={(value) =>
+                                updateQualificationField(index, "required", value)
+                              }
+                            />
+                            Required before handoff
+                          </label>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </CardContent>
             </Card>

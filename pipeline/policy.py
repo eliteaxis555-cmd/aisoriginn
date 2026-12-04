@@ -162,6 +162,9 @@ class PolicySelector:
                 next_stage="ended",
             )
 
+        if session.custom_mode:
+            return self._select_custom(session, extraction)
+
         # Rule 2: Save any newly mentioned facts to session
         self._apply_extraction(session, extraction)
 
@@ -264,6 +267,82 @@ class PolicySelector:
         )
 
     # --------------------------------------------------------------------------
+    # Generic per-agent field flow
+    # --------------------------------------------------------------------------
+    def _select_custom(self, session: ConversationSession, extraction) -> PolicyDecision:
+        """Qualification flow driven by the agent's configured fields."""
+        self._apply_custom_extraction(session, extraction)
+
+        user_query = ""
+        if session.recent_turns:
+            user_query = session.recent_turns[-1].normalized_transcript.lower()
+
+        if is_customer_question(user_query):
+            log.info("policy.custom_customer_question", query=user_query[:50])
+            return PolicyDecision(
+                mode=ResponseMode.LLM_GENERATE,
+                llm_prompt=self._build_llm_prompt(session),
+                next_stage=session.stage,
+            )
+
+        asked_field = session.next_missing_field
+        if asked_field:
+            answered = extraction.custom_fields.get(asked_field)
+            if answered is not None:
+                session.reset_field_attempts(asked_field)
+            else:
+                attempts = session.register_field_attempt(asked_field)
+                log.info(
+                    "policy.custom_field_attempt",
+                    field=asked_field,
+                    attempts=attempts,
+                    cap=MAX_FIELD_CLARIFICATIONS,
+                )
+                if attempts >= MAX_FIELD_CLARIFICATIONS:
+                    session.skip_field(asked_field)
+
+        for field, value in extraction.custom_fields.items():
+            if value is not None:
+                session.reset_field_attempts(field)
+
+        missing = session.missing_custom_fields()
+        if not missing:
+            log.info("policy.custom_all_facts_collected")
+            return PolicyDecision(
+                mode=ResponseMode.PYTHON_DIRECT,
+                direct_text=_CONFIRM_HANDOFF,
+                next_stage="handoff",
+            )
+
+        next_field = missing[0]
+        question = session.field_question(next_field)
+        if question:
+            log.info("policy.custom_next_question", field=next_field)
+            return PolicyDecision(
+                mode=ResponseMode.PYTHON_DIRECT,
+                direct_text=question,
+                next_stage=next_field,
+            )
+
+        # No fixed Telugu question was configured: let the LLM phrase it from
+        # the dashboard prompt and the dynamic context.
+        log.info("policy.custom_llm_question", field=next_field)
+        return PolicyDecision(
+            mode=ResponseMode.LLM_GENERATE,
+            llm_prompt=self._build_llm_prompt(session),
+            next_stage=next_field,
+        )
+
+    def _apply_custom_extraction(
+        self,
+        session: ConversationSession,
+        extraction,
+    ) -> None:
+        for field, value in (getattr(extraction, "custom_fields", None) or {}).items():
+            if value is not None:
+                session.update_custom_fact(field, value)
+
+    # --------------------------------------------------------------------------
     # Helpers
     # --------------------------------------------------------------------------
     def _apply_extraction(
@@ -339,12 +418,31 @@ class PolicySelector:
         """Creates the prompt telling the AI who it is and what to say next."""
         ctx = session.to_context_dict()
         facts_str = "\n".join(
-            f"  {k}: {v}" for k, v in ctx["facts"].items() if v is not None
+            f"  {ctx.get('field_labels', {}).get(k, k)}: {v}"
+            for k, v in ctx["facts"].items()
+            if v is not None
         )
         recent_str = "\n".join(
             f"  Turn {t['turn_id']}: {t['normalized']}"
             for t in ctx["recent_turns"][-3:]
         )
+
+        if session.custom_mode:
+            goal = ", ".join(session.field_label(field.key) for field in session.fields)
+            return f"""You are a polite Telugu-speaking qualification agent.
+Your goal is to collect: {goal}.
+Always respond in Telugu. Be polite and concise. Never ask more than one question at a time.
+
+Current facts collected:
+{facts_str or "  (none yet)"}
+
+Recent conversation:
+{recent_str or "  (none)"}
+
+Current stage: {ctx["stage"]}
+Next missing field: {ctx["next_missing_field"] or "all collected"}
+
+Respond with a single natural Telugu sentence to continue the conversation."""
 
         prompt = f"""You are a Telugu-speaking real-estate lead qualification agent.
 Your goal is to collect: location, budget, property type, bedrooms, timeline, and consent.

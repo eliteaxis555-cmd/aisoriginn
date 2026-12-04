@@ -82,6 +82,32 @@ class AgentFacts:
     opted_out: bool = False                  # True if caller said "stop calling" or "not interested"
 
 
+@dataclass
+class QualificationField:
+    """One per-agent qualification slot (real estate, admissions, insurance, ...)."""
+
+    key: str
+    label: str
+    question: str = ""
+    type: str = "text"          # text | number | boolean
+    required: bool = True
+
+    @classmethod
+    def from_dict(cls, value: dict) -> "QualificationField":
+        key = str(value.get("key") or "").strip()
+        label = str(value.get("label") or key).strip()
+        field_type = str(value.get("type") or "text").strip().lower()
+        if field_type not in ("text", "number", "boolean"):
+            field_type = "text"
+        return cls(
+            key=key,
+            label=label,
+            question=str(value.get("question") or "").strip(),
+            type=field_type,
+            required=bool(value.get("required", True)),
+        )
+
+
 # ------------------------------------------------------------------------------
 # ConversationSession — The Master Call State
 # ------------------------------------------------------------------------------
@@ -94,13 +120,26 @@ class ConversationSession:
     # We only keep the last 6 turns in active prompt context to prevent LLM memory overload
     RECENT_TURNS_WINDOW = 6
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        fields: Optional[list[QualificationField]] = None,
+    ) -> None:
         """
         Sets up a fresh notepad for a new call.
         session_id: A unique code for this call.
+        fields: optional per-agent qualification fields. When present, the
+        generic field flow is used instead of the built-in real-estate flow.
         """
         self.session_id = session_id
         self.session_start_ms: float = time.time() * 1000
+
+        # Per-agent qualification schema. Empty = built-in real-estate fields.
+        self.fields: list[QualificationField] = [
+            field for field in (fields or []) if field.key
+        ]
+        self.custom_mode: bool = bool(self.fields)
+        self.custom_facts: dict[str, object] = {}
 
         # Turn ID: Starts at 0 (greeting) and increments every time the user speaks
         self._current_turn_id: int = 0
@@ -271,6 +310,58 @@ class ConversationSession:
         setattr(self.facts, field, new_value)
         log.debug("session.fact_updated", field=field, value=new_value)
 
+    def update_custom_fact(
+        self,
+        field: str,
+        new_value: object,
+        raw_text: str = "",
+        turn_id: Optional[int] = None,
+    ) -> None:
+        """Update one per-agent qualification field."""
+        old_value = self.custom_facts.get(field)
+        if old_value is not None and old_value != new_value:
+            self.corrections.append(
+                CorrectionEntry(
+                    turn_id=turn_id if turn_id is not None else self._current_turn_id,
+                    field=field,
+                    old_value=old_value,
+                    new_value=new_value,
+                    raw_text=raw_text,
+                )
+            )
+            log.info(
+                "session.custom_fact_corrected",
+                field=field,
+                old_value=old_value,
+                new_value=new_value,
+            )
+        self.custom_facts[field] = new_value
+        log.debug("session.custom_fact_updated", field=field, value=new_value)
+
+    def custom_fact(self, field: str) -> object:
+        return self.custom_facts.get(field)
+
+    def missing_custom_fields(self) -> list[str]:
+        return [
+            field.key
+            for field in self.fields
+            if field.required
+            and self.custom_facts.get(field.key) is None
+            and not self.is_field_skipped(field.key)
+        ]
+
+    def field_label(self, field: str) -> str:
+        for item in self.fields:
+            if item.key == field:
+                return item.label or item.key
+        return field
+
+    def field_question(self, field: str) -> str:
+        for item in self.fields:
+            if item.key == field:
+                return item.question
+        return ""
+
     def update_stage(self, new_stage: str, next_missing: Optional[str] = None) -> None:
         """Moves the conversation forward (e.g. from 'location' to 'budget')."""
         log.info(
@@ -337,8 +428,12 @@ class ConversationSession:
 
     def to_context_dict(self) -> dict:
         """Packages the customer facts and recent turns into a dictionary for the AI prompt."""
-        return {
-            "facts": {
+        if self.custom_mode:
+            facts = dict(self.custom_facts)
+            facts["opted_out"] = self.facts.opted_out
+            labels = {field.key: field.label for field in self.fields}
+        else:
+            facts = {
                 "location": self.facts.location,
                 "budget_rupees": self.facts.budget_rupees,
                 "property_type": self.facts.property_type,
@@ -347,7 +442,13 @@ class ConversationSession:
                 "preferences": self.facts.preferences,
                 "consent": self.facts.consent,
                 "opted_out": self.facts.opted_out,
-            },
+            }
+            labels = {}
+
+        return {
+            "facts": facts,
+            "field_labels": labels,
+            "custom_mode": self.custom_mode,
             "stage": self.stage,
             "next_missing_field": self.next_missing_field,
             "recent_turns": [
@@ -368,6 +469,8 @@ class ConversationSession:
             "stage": self.stage,
             "next_missing_field": self.next_missing_field,
             "facts": self.facts.__dict__,
+            "custom_facts": dict(self.custom_facts),
+            "fields": [field.__dict__ for field in self.fields],
             "corrections": [c.__dict__ for c in self.corrections],
             "recent_turns_count": len(self._recent_turns),
             "total_turns": len(self._all_turns),

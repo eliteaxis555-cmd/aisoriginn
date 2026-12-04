@@ -225,6 +225,68 @@ def _coerce_int(value: Any, minimum: int, maximum: int) -> Optional[int]:
     return number if minimum <= number <= maximum else None
 
 
+def _coerce_number(value: Any) -> Optional[float | int]:
+    """Coerce a generic numeric field without real-estate range assumptions."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        try:
+            number = float(re.sub(r"[^\d.-]", "", str(value)))
+        except (TypeError, ValueError):
+            return None
+    if number != number:  # NaN
+        return None
+    return int(number) if number.is_integer() else number
+
+
+def build_custom_extraction_prompt(fields: list[dict[str, Any]]) -> str:
+    """Build a stable extractor prompt for an agent-defined field schema."""
+    keys = [str(field.get("key")) for field in fields if field.get("key")]
+    schema_lines = []
+    for field in fields:
+        key = str(field.get("key"))
+        field_type = str(field.get("type") or "text").lower()
+        json_type = "number" if field_type == "number" else "boolean" if field_type == "boolean" else "string"
+        schema_lines.append(f'  "{key}": {json_type}|null,')
+    schema_lines.append('  "opted_out": boolean|null,')
+    schema_lines.append('  "goodbye": boolean|null,')
+    evidence_lines = [f'    "{key}": string|null,' for key in keys]
+    evidence_lines.append('    "opted_out": string|null,')
+    evidence_lines.append('    "goodbye": string|null')
+
+    field_lines = [
+        f'- {field.get("key")} ({field.get("type") or "text"}): '
+        f'{field.get("label") or field.get("key")}'
+        for field in fields
+    ]
+
+    return (
+        "You are a strict structured-data extractor for a Telugu phone call.\n"
+        "Return ONLY one valid JSON object. No markdown, no explanation, no extra keys.\n\n"
+        "JSON schema:\n"
+        "{\n"
+        + "\n".join(schema_lines)
+        + '\n  "evidence": {\n'
+        + "\n".join(evidence_lines)
+        + "\n  }\n}\n\n"
+        "Fields to extract:\n"
+        + "\n".join(field_lines)
+        + "\n\nRules:\n"
+        "1. Extract ONLY from the caller's current utterance. Never infer an answer from the agent's question.\n"
+        "2. The utterance may be Telugu, English, or mixed Tanglish. Understand both scripts.\n"
+        "3. If a field is not explicitly stated in this utterance, use null. Never guess.\n"
+        "4. For EVERY non-null field, copy the exact caller words that prove it into evidence.\n"
+        "   If you cannot quote evidence, set that field to null.\n"
+        "5. opted_out=true ONLY for an explicit request to stop contact:\n"
+        "   stop calling, do not call, not interested, remove me, unsubscribe, కాల్ చేయవద్దు, ఆసక్తి లేదు.\n"
+        "   A plain no or వద్దు is NOT opted_out.\n"
+        '6. "bye", "బై", "goodbye" means goodbye=true.\n'
+        "7. Output valid JSON only."
+    )
+
+
 def _coerce_budget(value: Any, evidence: str, utterance: str) -> Optional[float]:
     """Return absolute rupees, or None. Never invent a budget."""
     if value is None or isinstance(value, bool):
@@ -270,12 +332,15 @@ def parse_extraction_payload(
     payload: Any,
     utterance: str,
     last_question: str = "",
+    fields: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[ExtractionResult, list[str]]:
     """
     Convert the LLM's JSON into a validated ExtractionResult.
 
     Returns (result, rejected_fields). A field is rejected when its evidence is
     missing/not found in the utterance, or its value is outside the allowed set.
+    When `fields` is provided, the agent's generic schema is used instead of the
+    built-in real-estate schema.
     """
     result = ExtractionResult(source="llm")
     rejected: list[str] = []
@@ -293,6 +358,50 @@ def parse_extraction_payload(
 
     def reject(field: str) -> None:
         rejected.append(field)
+
+    if fields:
+        for field in fields:
+            key = str(field.get("key") or "")
+            if not key:
+                continue
+            raw = payload.get(key)
+            if raw in (None, "", "null"):
+                continue
+            if not _evidence_matches(ev(key), utterance):
+                reject(key)
+                continue
+            field_type = str(field.get("type") or "text").lower()
+            if field_type == "boolean":
+                value = _coerce_bool(raw)
+            elif field_type == "number":
+                value = _coerce_number(raw)
+            else:
+                value = str(raw).strip()[:300] or None
+            if value is not None:
+                result.custom_fields[key] = value
+            else:
+                reject(key)
+
+        opted_out = _coerce_bool(payload.get("opted_out"))
+        if opted_out is not None:
+            evidence_text = _norm_text(ev("opted_out"))
+            explicit_request = any(
+                contains_phrase(evidence_text, phrase) for phrase in OPT_OUT_PHRASES
+            )
+            if opted_out and not explicit_request:
+                reject("opted_out")
+            elif _evidence_matches(ev("opted_out"), utterance):
+                result.opted_out = opted_out
+            else:
+                reject("opted_out")
+
+        goodbye = _coerce_bool(payload.get("goodbye"))
+        if goodbye is not None and _evidence_matches(ev("goodbye"), utterance):
+            result.goodbye = goodbye
+        elif goodbye is not None:
+            reject("goodbye")
+
+        return result, rejected
 
     # Location -------------------------------------------------------------
     # IMPORTANT: canonicalize from the caller's EVIDENCE quote first, not from
@@ -426,6 +535,7 @@ def merge_extraction_results(
         goodbye=regex_result.goodbye,
         consent=regex_result.consent,
         needs_clarification=list(regex_result.needs_clarification),
+        custom_fields=dict(llm_result.custom_fields),
         source="merged",
     )
 
@@ -461,10 +571,21 @@ class LLMExtractor:
         timeout_s: float = 8.0,
         max_completion_tokens: int = 400,
         reasoning_effort: Optional[str] = "low",
+        fields: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self._api_key = api_key or os.environ.get("GROQ_API_KEY", "")
         if not self._api_key:
             raise EnvironmentError("GROQ_API_KEY is required for LLM extraction")
+
+        self._fields = [
+            field for field in (fields or []) if str(field.get("key") or "").strip()
+        ]
+        self._custom_mode = bool(self._fields)
+        self._system_prompt = (
+            build_custom_extraction_prompt(self._fields)
+            if self._custom_mode
+            else EXTRACTION_SYSTEM_PROMPT
+        )
 
         self._base_url = base_url or os.environ.get(
             "GROQ_EXTRACTION_BASE_URL", "https://api.groq.com/openai/v1"
@@ -504,7 +625,7 @@ class LLMExtractor:
         request: dict[str, Any] = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
+                {"role": "system", "content": self._system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.0,
@@ -597,7 +718,10 @@ class LLMExtractor:
             )
 
         result, rejected = parse_extraction_payload(
-            payload, utterance, last_question=last_question
+            payload,
+            utterance,
+            last_question=last_question,
+            fields=self._fields if self._custom_mode else None,
         )
         diagnostics.rejected_fields = rejected
 
@@ -615,6 +739,7 @@ class LLMExtractor:
             consent=result.consent,
             opted_out=result.opted_out,
             goodbye=result.goodbye,
+            custom_fields=result.custom_fields or None,
             rejected=rejected,
         )
         return result, diagnostics
@@ -626,13 +751,33 @@ class LLMExtractor:
         except Exception:
             pass
 
-    @staticmethod
     def _build_user_prompt(
+        self,
         utterance: str,
         known_facts: dict[str, Any],
         last_question: str,
     ) -> str:
         # Keep this compact: only facts that can resolve a correction/consent.
+        if self._custom_mode:
+            known = {
+                key: value
+                for key, value in known_facts.items()
+                if value is not None and key != "opted_out"
+            }
+            field_spec = "\n".join(
+                f"- {field.get('key')}: {field.get('label') or field.get('key')} "
+                f"({field.get('type') or 'text'})"
+                for field in self._fields
+            )
+            return (
+                f"Fields to extract:\n{field_spec}\n\n"
+                f"Known facts (do not repeat unless the caller changes them): "
+                f"{json.dumps(known, ensure_ascii=False)}\n"
+                f"Last agent question: {json.dumps(last_question or '', ensure_ascii=False)}\n"
+                f"Caller utterance: {json.dumps(utterance, ensure_ascii=False)}\n"
+                "Return the JSON object now."
+            )
+
         known = {
             key: known_facts.get(key)
             for key in ("location", "budget_rupees", "property_type", "bedrooms", "timeline", "consent")

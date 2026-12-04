@@ -125,14 +125,24 @@ class ContextBuilder:
             if next_missing_override is not None
             else ctx["next_missing_field"]
         )
-        collected = {k: v for k, v in facts.items() if v is not None}
+        labels = ctx.get("field_labels", {})
+        collected = {
+            key: value
+            for key, value in facts.items()
+            if value is not None and key != "opted_out"
+        }
         # Skipped fields must not appear as "unknown" or the LLM will ask them
         # again after the loop guard has moved on.
-        missing = [
-            k
-            for k, v in facts.items()
-            if v is None and not session.is_field_skipped(k)
-        ]
+        if session.custom_mode:
+            missing = session.missing_custom_fields()
+        else:
+            missing = [
+                k
+                for k, v in facts.items()
+                if v is None and not session.is_field_skipped(k)
+            ]
+        if next_missing is None and missing:
+            next_missing = missing[0]
 
         lines = [
             "Current validated lead context:",
@@ -140,13 +150,18 @@ class ContextBuilder:
         ]
         if collected:
             lines.append("Known facts:")
-            lines.extend(f"- {key}: {value}" for key, value in collected.items())
+            lines.extend(
+                f"- {labels.get(key, key)}: {value}"
+                for key, value in collected.items()
+            )
         if missing:
             lines.append("Unknown facts:")
-            lines.extend(f"- {field}" for field in missing)
+            lines.extend(f"- {labels.get(field, field)}" for field in missing)
         lines.append(f"Current qualification stage: {ctx['stage']}")
         if next_missing:
-            lines.append(f"Next missing field to collect: {next_missing}")
+            lines.append(
+                f"Next missing field to collect: {labels.get(next_missing, next_missing)}"
+            )
             lines.append(
                 "Instruction: Respond warmly and conversationally in Telugu (maximum 1-2 sentences). "
                 "Acknowledge the caller's last statement, and naturally ask about the next missing field. "

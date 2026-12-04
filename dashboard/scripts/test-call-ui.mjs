@@ -72,7 +72,7 @@ await page.waitForFunction(
   },
   { timeout: 60000 },
 );
-await new Promise((resolve) => setTimeout(resolve, 6000));
+await new Promise((resolve) => setTimeout(resolve, 20000));
 
 const state = await page.evaluate(() => {
   const dialog = document.querySelector('[role="dialog"]');

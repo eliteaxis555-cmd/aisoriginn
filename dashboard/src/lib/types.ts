@@ -168,6 +168,15 @@ export interface AgentBehavior {
   voicemail_detection: boolean;
   end_call_phrases: string[];
   transfer_enabled: boolean;
+  qualification_fields?: QualificationField[];
+}
+
+export interface QualificationField {
+  key: string;
+  label: string;
+  question: string;
+  type: "text" | "number" | "boolean";
+  required: boolean;
 }
 
 export interface AgentVersion {

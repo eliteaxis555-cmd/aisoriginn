@@ -50,7 +50,7 @@ from livekit.agents import (
 from livekit.plugins import cartesia, openai, silero, soniox  # soniox kept for later
 
 # Internal Phase 1 modules (Normalizer, Policy, Session, Latency)
-from core.session import AgentFacts, ConversationSession
+from core.session import AgentFacts, ConversationSession, QualificationField
 from core.platform import PlatformClient, PlatformContext, resolve_context
 from pipeline.normalizer import Normalizer, ExtractionResult
 from pipeline.output_normalizer import stream_normalize_for_tts
@@ -248,7 +248,11 @@ class TeluguRealEstateAgent(Agent):
             # Raw text is intentional: the LLM handles Telugu/Tanglish better
             # than the normalized copy, and raw is what the caller actually said.
             utterance=utterance,
-            known_facts=asdict(self._session.facts),
+            known_facts=(
+                dict(self._session.custom_facts)
+                if self._session.custom_mode
+                else asdict(self._session.facts)
+            ),
             last_question=self._session.last_question,
         )
 
@@ -268,12 +272,15 @@ class TeluguRealEstateAgent(Agent):
         expected = self._expected_field()
         if not expected:
             return False
-        if getattr(regex_extraction, expected, None) is not None:
+        if self._session.custom_mode:
+            if regex_extraction.custom_fields.get(expected) is not None:
+                return False
+        elif getattr(regex_extraction, expected, None) is not None:
             return False
         # If the caller clearly answered a DIFFERENT slot (e.g. said "30 days"
         # while we were on budget), waiting for the asked slot is pointless.
         # Capture the volunteered field instantly instead of burning the grace.
-        if any(
+        if not self._session.custom_mode and any(
             getattr(regex_extraction, field, None) is not None
             for field in FACT_FIELDS
             if field != expected
@@ -372,6 +379,24 @@ class TeluguRealEstateAgent(Agent):
             self._fact_sources[field] = outcome.turn_id
             changed.append(field)
 
+        for field, value in (outcome.result.custom_fields or {}).items():
+            if value is None:
+                continue
+            if outcome.turn_id < self._fact_sources.get(field, -1):
+                continue
+            current = self._session.custom_facts.get(field)
+            if current == value:
+                self._fact_sources[field] = outcome.turn_id
+                continue
+            self._session.update_custom_fact(
+                field,
+                value,
+                raw_text=outcome.utterance,
+                turn_id=outcome.turn_id,
+            )
+            self._fact_sources[field] = outcome.turn_id
+            changed.append(field)
+
         if outcome.result.goodbye:
             self._session.pending_goodbye = True
 
@@ -407,6 +432,11 @@ class TeluguRealEstateAgent(Agent):
             for field in FACT_FIELDS
             if getattr(outcome.result, field, None) is not None
         ]
+        filled.extend(
+            key
+            for key, value in (outcome.result.custom_fields or {}).items()
+            if value is not None
+        )
         self._call_logger.record_turn_streaming_metrics(
             outcome.turn_id,
             llm_extraction_used=used,
@@ -439,29 +469,39 @@ class TeluguRealEstateAgent(Agent):
 
     def _inject_fresh_context(self, chat_ctx: lk_llm.ChatContext) -> None:
         """Replace the dynamic-context message with the current facts + partial speculation."""
-        facts = asdict(self._session.facts)
-        speculation = self._session.speculative_for_turn(
-            self._session.current_turn_id + 1
-        )
-        if speculation:
-            facts.update(
-                {key: value for key, value in speculation.items() if value is not None}
+        if self._session.custom_mode:
+            facts = dict(self._session.custom_facts)
+            missing = self._session.missing_custom_fields()
+            next_missing = missing[0] if missing else None
+            dynamic_context = self._context_builder.build_dynamic_context(
+                self._session,
+                facts_override=facts,
+                next_missing_override=next_missing,
             )
+        else:
+            facts = asdict(self._session.facts)
+            speculation = self._session.speculative_for_turn(
+                self._session.current_turn_id + 1
+            )
+            if speculation:
+                facts.update(
+                    {key: value for key, value in speculation.items() if value is not None}
+                )
 
-        merged_facts = replace(
-            self._session.facts,
-            **{
-                key: value
-                for key, value in facts.items()
-                if key in AgentFacts.__dataclass_fields__
-            },
-        )
-        next_missing = self._policy._next_missing_field(merged_facts, self._session)
-        dynamic_context = self._context_builder.build_dynamic_context(
-            self._session,
-            facts_override=facts,
-            next_missing_override=next_missing,
-        )
+            merged_facts = replace(
+                self._session.facts,
+                **{
+                    key: value
+                    for key, value in facts.items()
+                    if key in AgentFacts.__dataclass_fields__
+                },
+            )
+            next_missing = self._policy._next_missing_field(merged_facts, self._session)
+            dynamic_context = self._context_builder.build_dynamic_context(
+                self._session,
+                facts_override=facts,
+                next_missing_override=next_missing,
+            )
 
         # Keep the stable system prompt + conversation history byte-for-byte
         # stable for Groq prefix caching. Only the trailing dynamic message moves.
@@ -556,9 +596,13 @@ class TeluguRealEstateAgent(Agent):
 
         # Ensure next_missing_field is populated before Turn 1 (starts as None on greeting)
         if self._session.next_missing_field is None and self._session.stage not in ("handoff", "ended"):
-            self._session.next_missing_field = self._policy._next_missing_field(
-                self._session.facts, self._session
-            )
+            if self._session.custom_mode:
+                missing = self._session.missing_custom_fields()
+                self._session.next_missing_field = missing[0] if missing else None
+            else:
+                self._session.next_missing_field = self._policy._next_missing_field(
+                    self._session.facts, self._session
+                )
 
         dynamic_context = self._context_builder.build_dynamic_context(self._session)
         if dynamic_context:
@@ -737,7 +781,11 @@ class TeluguRealEstateAgent(Agent):
             turn_id=current_turn_id,
         )
 
-        next_missing = self._policy._next_missing_field(self._session.facts, self._session)
+        if self._session.custom_mode:
+            missing = self._session.missing_custom_fields()
+            next_missing = missing[0] if missing else None
+        else:
+            next_missing = self._policy._next_missing_field(self._session.facts, self._session)
         if decision.next_stage:
             self._session.update_stage(decision.next_stage, next_missing)
 
@@ -936,7 +984,20 @@ async def entrypoint(ctx: JobContext) -> None:
         )
 
     # 2. Initialize tracking & pipeline state
-    session = ConversationSession(session_id=session_id)
+    platform_agent_cfg = (platform_config or {}).get("agent") or {}
+    behavior_cfg = platform_agent_cfg.get("behavior") or {}
+    qualification_fields = [
+        QualificationField.from_dict(item)
+        for item in (behavior_cfg.get("qualification_fields") or [])
+        if isinstance(item, dict) and str(item.get("key") or "").strip()
+    ]
+    log.info(
+        "agent.qualification_fields",
+        mode="custom" if qualification_fields else "real_estate",
+        fields=[field.key for field in qualification_fields],
+    )
+
+    session = ConversationSession(session_id=session_id, fields=qualification_fields)
     latency = LatencyTracker(session_id=session_id)
     latency.new_turn(turn_id=0)
     call_logger = CallLogger(session_id=session_id, room_name=getattr(ctx.room, "name", None))
@@ -947,12 +1008,10 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # 3. Initialize Provider Plugins from the dashboard configuration
     # (falls back to .env when the dashboard has no stored key)
-    platform_agent_cfg = (platform_config or {}).get("agent") or {}
     platform_providers = (platform_config or {}).get("providers") or {}
     stt_cfg = platform_agent_cfg.get("stt") or {}
     llm_cfg = platform_agent_cfg.get("llm") or {}
     tts_cfg = platform_agent_cfg.get("tts") or {}
-    behavior_cfg = platform_agent_cfg.get("behavior") or {}
 
     # Lead + campaign values used by {{placeholders}} in the prompt, first
     # message and disclosure. The dashboard preview uses the same names.
@@ -1147,6 +1206,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 reasoning_effort=os.environ.get(
                     "LLM_EXTRACTION_REASONING_EFFORT", "low"
                 ),
+                fields=[field.__dict__ for field in qualification_fields],
             )
             agent._extraction_manager = LLMExtractionManager(
                 extractor,

@@ -5,7 +5,7 @@ import { revalidatePath } from "next/cache";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { TOOL_CATALOG } from "@/lib/constants";
-import type { AgentBehavior, AgentVariable } from "@/lib/types";
+import type { AgentBehavior, AgentVariable, QualificationField } from "@/lib/types";
 
 export interface AgentSaveInput {
   name: string;
@@ -19,6 +19,7 @@ export interface AgentSaveInput {
   llm: { provider: string; model: string; temperature: number; max_tokens: number };
   tts: { provider: string; voice: string; speed: number; emotion?: string };
   behavior: AgentBehavior;
+  qualificationFields: QualificationField[];
   maxCallSeconds: number;
   recordingEnabled: boolean;
 }
@@ -86,6 +87,28 @@ function cleanVariables(variables: AgentVariable[] | undefined): AgentVariable[]
   return rows;
 }
 
+function cleanQualificationFields(fields: QualificationField[] | undefined): QualificationField[] {
+  const seen = new Set<string>();
+  const rows: QualificationField[] = [];
+  for (const field of fields ?? []) {
+    const key = String(field.key ?? "")
+      .trim()
+      .replace(/[^\w]/g, "_")
+      .toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const type = ["text", "number", "boolean"].includes(field.type) ? field.type : "text";
+    rows.push({
+      key,
+      label: String(field.label ?? key).trim() || key,
+      question: String(field.question ?? "").trim(),
+      type,
+      required: Boolean(field.required),
+    });
+  }
+  return rows;
+}
+
 function toRow(input: AgentSaveInput) {
   return {
     name: input.name.trim(),
@@ -126,6 +149,7 @@ function toRow(input: AgentSaveInput) {
         .map((phrase) => phrase.trim())
         .filter(Boolean),
       transfer_enabled: Boolean(input.behavior?.transfer_enabled),
+      qualification_fields: cleanQualificationFields(input.qualificationFields),
     },
     max_call_seconds: Math.round(numberOr(input.maxCallSeconds, 600, 30, 3600)),
     recording_enabled: Boolean(input.recordingEnabled),

@@ -47,6 +47,7 @@ class ExtractionResult:
     opted_out: Optional[bool] = None          # True if caller said "don't call" or "not interested"
     goodbye: Optional[bool] = None            # True if caller said "bye" / "బై" / "goodbye"
     consent: Optional[bool] = None            # True if caller agreed to WhatsApp / contact
+    custom_fields: dict[str, object] = field(default_factory=dict)  # Per-agent qualification fields
     needs_clarification: list[str] = field(default_factory=list)  # Any vague fields
     source: str = "regex"                     # "regex" | "llm" | "merged" (for audit)
 
