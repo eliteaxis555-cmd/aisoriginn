@@ -156,9 +156,20 @@ _STAGE_TO_FIELD: dict[str, str] = {
 }
 
 
-# Pre-recorded / Default welcome greeting in Telugu
-GREETING_TEXT = "నమస్కారం అండి! నేను మీ రియల్ ఎస్టేట్ అసిస్టెంట్ ని. మీకు ఎలాంటి ప్రాపర్టీ కావాలి?"
+# Pre-recorded / Default welcome greeting in Telugu. Used only when an agent
+# has no first_message configured; keep it neutral so a new agent does not
+# introduce itself as a real-estate assistant.
+GREETING_TEXT = "నమస్కారం! నేను మీ అసిస్టెంట్ మాట్లాడుతున్నాను. మీకు సహాయం చేయడానికి ఒక నిమిషం సమయం ఉందా?"
 _DYNAMIC_CONTEXT_MARKER = "Current validated lead context:"
+
+# Appended to every agent's prompt (dashboard prompt or built-in). These are
+# platform rules, not per-agent copy: they keep refusals from turning into
+# repeated questions and keep replies short enough to speak.
+PLATFORM_RULES = """Platform conversation rules (always follow these):
+- If the caller says no, not interested, don't want it, stop, వద్దు, అక్కర్లేదు, or asks not to be called: do not ask the next qualification question. Acknowledge briefly, say a short goodbye in Telugu, and end the conversation.
+- Never repeat a question the caller has already answered or refused.
+- Ask at most one question per reply, in one short spoken sentence.
+- Stay in Telugu unless the caller speaks English."""
 
 
 class TeluguRealEstateAgent(Agent):
@@ -182,7 +193,9 @@ class TeluguRealEstateAgent(Agent):
         instructions_override: Optional[str] = None,
     ) -> None:
         system_instructions = instructions_override or context_builder.build_system_prompt()
-        super().__init__(instructions=system_instructions)
+        super().__init__(
+            instructions=f"{system_instructions.rstrip()}\n\n{PLATFORM_RULES}"
+        )
 
         self._session = session
         self._latency = latency
@@ -201,8 +214,9 @@ class TeluguRealEstateAgent(Agent):
         self._fact_sources: dict[str, int] = {}
 
     def _stable_prompt(self) -> str:
-        """Dashboard prompt when configured, otherwise the built-in prompt."""
-        return self._instructions_override or self._context_builder.build_system_prompt()
+        """Dashboard prompt plus platform rules (stable for Groq prefix caching)."""
+        base = self._instructions_override or self._context_builder.build_system_prompt()
+        return f"{base.rstrip()}\n\n{PLATFORM_RULES}"
 
     def invalidate_active_turn(self) -> None:
         """Invalidates in-flight response generation on genuine caller interruption."""
@@ -823,11 +837,10 @@ class TeluguRealEstateAgent(Agent):
             raise StopResponse()
 
         # 5. Handle Direct Response (qualification question)
-        # Fixed qualification questions are spoken directly (fast path). The LLM
-        # is only used when the caller asks something off-script, so a normal
-        # turn never waits for a Groq round-trip. Set ALWAYS_USE_LLM=true to
-        # force every turn through the model.
-        always_use_llm = os.environ.get("ALWAYS_USE_LLM", "false").lower() in ("true", "1", "yes")
+        # Every turn is phrased by the LLM. The policy still decides which
+        # field to ask next, but the wording is generated (set false only when
+        # you deliberately want the fixed Python questions spoken verbatim).
+        always_use_llm = os.environ.get("ALWAYS_USE_LLM", "true").lower() in ("true", "1", "yes")
         is_testing = "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST") is not None
         if is_testing and os.environ.get("FORCE_LLM_TEST", "").lower() not in ("true", "1", "yes"):
             always_use_llm = False

@@ -139,7 +139,7 @@ function toRow(input: AgentSaveInput) {
       turn_sensitivity: ["low", "medium", "high"].includes(input.behavior?.turn_sensitivity)
         ? input.behavior.turn_sensitivity
         : "medium",
-      interruption_allowed: Boolean(input.behavior?.interruption_allowed),
+      interruption_allowed: input.behavior?.interruption_allowed !== false,
       silence_timeout_seconds: Math.round(
         numberOr(input.behavior?.silence_timeout_seconds, 6, 1, 120),
       ),

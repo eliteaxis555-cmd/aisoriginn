@@ -113,10 +113,13 @@ Rules:
 7. "అవును", "సరే", "yes", "ok" means consent=true ONLY when the last agent question
    was about calling/contacting them. Otherwise consent=null.
 8. opted_out=true ONLY for an explicit request to stop contact:
-   "stop calling", "do not call", "not interested", "remove me", "unsubscribe",
-   "కాల్ చేయవద్దు", "ఆస్క్తి లేదు".
-   A plain "no" or "వద్దు" is NOT opted_out; it is a normal answer or consent=false.
-   "bye", "బై", "goodbye" means goodbye=true.
+   "stop calling", "do not call", "remove me", "unsubscribe",
+   "కాల్ చేయవద్దు", "మళ్ళీ కాల్ చేయవద్దు", "నంబర్ తీసేయండి".
+   goodbye=true when the caller clearly refuses the offer or ends the call:
+   "not interested", "no", "don't want", "వద్దు", "అక్కర్లేదు", "ఆసక్తి లేదు",
+   "bye", "బై", "goodbye", "సెలవు".
+   If the caller says "no" to one option but keeps engaging ("no, I want a villa"),
+   goodbye=null.
 9. Output valid JSON only.
 
 Examples:
@@ -280,9 +283,10 @@ def build_custom_extraction_prompt(fields: list[dict[str, Any]]) -> str:
         "4. For EVERY non-null field, copy the exact caller words that prove it into evidence.\n"
         "   If you cannot quote evidence, set that field to null.\n"
         "5. opted_out=true ONLY for an explicit request to stop contact:\n"
-        "   stop calling, do not call, not interested, remove me, unsubscribe, కాల్ చేయవద్దు, ఆసక్తి లేదు.\n"
-        "   A plain no or వద్దు is NOT opted_out.\n"
-        '6. "bye", "బై", "goodbye" means goodbye=true.\n'
+        "   stop calling, do not call, remove me, unsubscribe, కాల్ చేయవద్దు, మళ్ళీ కాల్ చేయవద్దు.\n"
+        "6. goodbye=true when the caller clearly refuses the offer or ends the call:\n"
+        "   not interested, no, don't want, వద్దు, అక్కర్లేదు, ఆసక్తి లేదు, bye, బై, goodbye, సెలవు.\n"
+        "   If the caller says no to one option but keeps engaging (no, I want a villa), goodbye=null.\n"
         "7. Output valid JSON only."
     )
 
