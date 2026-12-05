@@ -243,7 +243,7 @@ export async function createAgentAction(input: {
       llm: { provider: "groq", model: "openai/gpt-oss-20b", temperature: 0.6, max_tokens: 512 },
       tts: {
         provider: "cartesia",
-        voice: "a395c9a3-db64-4afb-b0e7-f8e03859d012",
+        voice: "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3",
         speed: 1,
         emotion: "",
       },

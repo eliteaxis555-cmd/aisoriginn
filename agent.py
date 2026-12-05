@@ -116,6 +116,7 @@ def _patch_roomio_subscription_wait() -> None:
         from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 
         async def _publish_track(self) -> None:
+            timeout_s = float(os.environ.get("ROOMIO_SUBSCRIPTION_TIMEOUT_S", "4"))
             async with self._lock:
                 track = _rtc.LocalAudioTrack.create_audio_track(
                     self._track_name, self._audio_source
@@ -123,19 +124,20 @@ def _patch_roomio_subscription_wait() -> None:
                 self._publication = await self._room.local_participant.publish_track(
                     track, self._publish_options
                 )
+                started = time.monotonic()
                 try:
                     await asyncio.wait_for(
                         self._publication.wait_for_subscription(),
-                        timeout=float(
-                            os.environ.get("ROOMIO_SUBSCRIPTION_TIMEOUT_S", "10")
-                        ),
+                        timeout=timeout_s,
+                    )
+                    log.info(
+                        "roomio.subscription_ready",
+                        waited_ms=round((time.monotonic() - started) * 1000.0, 1),
                     )
                 except asyncio.TimeoutError:
                     log.warning(
                         "roomio.subscription_timeout",
-                        timeout_s=float(
-                            os.environ.get("ROOMIO_SUBSCRIPTION_TIMEOUT_S", "10")
-                        ),
+                        timeout_s=timeout_s,
                     )
                 if not self._subscribed_fut.done():
                     self._subscribed_fut.set_result(None)
@@ -1193,7 +1195,7 @@ async def entrypoint(ctx: JobContext) -> None:
     # back to CARTESIA_VOICE_ID from the environment.
     voice = str(tts_cfg.get("voice") or "").strip()
     if not (len(voice) == 36 and voice.count("-") == 4):
-        voice = os.environ.get("CARTESIA_VOICE_ID", "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d")
+        voice = os.environ.get("CARTESIA_VOICE_ID", "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3")
     tts_speed = tts_cfg.get("speed")
     tts_emotion = (
         str(tts_cfg.get("emotion") or "").strip()

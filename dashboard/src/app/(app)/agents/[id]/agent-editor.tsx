@@ -77,8 +77,8 @@ const TABS = [
 ] as const;
 
 const VOICE_SUGGESTIONS = [
-  { id: "a395c9a3-db64-4afb-b0e7-f8e03859d012", label: "Telugu — Meera (current)" },
-  { id: "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d", label: "Telugu — Default" },
+  { id: "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3", label: "Telugu — Meera (verified)" },
+  { id: "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d", label: "Telugu — Alternate" },
 ];
 
 interface ProviderStatus {
