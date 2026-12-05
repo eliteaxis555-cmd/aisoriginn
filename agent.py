@@ -215,6 +215,19 @@ _STAGE_TO_FIELD: dict[str, str] = {
 GREETING_TEXT = "నమస్కారం! నేను మీ అసిస్టెంట్ మాట్లాడుతున్నాను. మీకు సహాయం చేయడానికి ఒక నిమిషం సమయం ఉందా?"
 _DYNAMIC_CONTEXT_MARKER = "Current validated lead context:"
 
+
+# gpt-oss occasionally emits a tool-call token even when the agent defines no
+# tools. Groq rejects that completion ("Tool choice is none, but model called a
+# tool"), and if both retries fail the turn is silent. A single harmless
+# placeholder tool keeps the provider's tool parser valid: the stray call runs
+# as a no-op and the model then produces its normal reply.
+@lk_llm.function_tool(
+    name="noop",
+    description="Placeholder only. Never call this tool.",
+)
+async def _noop_tool() -> str:
+    return ""
+
 # Appended to every agent's prompt (dashboard prompt or built-in). These are
 # platform rules, not per-agent copy: they keep refusals from turning into
 # repeated questions and keep replies short enough to speak.
@@ -247,7 +260,10 @@ class TeluguRealEstateAgent(Agent):
     ) -> None:
         system_instructions = instructions_override or context_builder.build_system_prompt()
         super().__init__(
-            instructions=f"{system_instructions.rstrip()}\n\n{PLATFORM_RULES}"
+            instructions=f"{system_instructions.rstrip()}\n\n{PLATFORM_RULES}",
+            # Placeholder tool: keeps Groq's tool parser valid when gpt-oss emits
+            # a stray tool-call token. It is never meant to be used.
+            tools=[_noop_tool],
         )
 
         self._session = session
@@ -534,15 +550,20 @@ class TeluguRealEstateAgent(Agent):
             log.warning("pipeline.context_injection_failed", error=str(exc))
         # gpt-oss occasionally emits a tool-call token even though this agent
         # defines zero tools. Groq rejects that when tool_choice is "none"
-        # ("Tool choice is none, but model called a tool") and LiveKit retries.
-        # With zero tools, explicitly allow tool calls ("auto"): LiveKit then
-        # ignores an unknown call instead of failing the whole turn.
+        # ("Tool choice is none, but model called a tool") and the whole turn
+        # can end silent. Give the request one harmless placeholder tool so the
+        # stray call is accepted and executed as a no-op.
         if not tools:
+            tools = [*tools, _noop_tool]
             model_settings = replace(model_settings, tool_choice="auto")
         log.info(
             "llm.request",
             tool_count=len(tools),
-            tool_names=[getattr(tool, "name", None) for tool in tools][:8],
+            tool_names=[
+                getattr(tool, "name", None)
+                or getattr(getattr(tool, "info", None), "name", None)
+                for tool in tools
+            ][:8],
             tool_choice=str(getattr(model_settings, "tool_choice", None)),
         )
         return Agent.default.llm_node(self, chat_ctx, tools, model_settings)
