@@ -116,7 +116,7 @@ def _patch_roomio_subscription_wait() -> None:
         from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 
         async def _publish_track(self) -> None:
-            timeout_s = float(os.environ.get("ROOMIO_SUBSCRIPTION_TIMEOUT_S", "4"))
+            timeout_s = float(os.environ.get("ROOMIO_SUBSCRIPTION_TIMEOUT_S", "12"))
             async with self._lock:
                 track = _rtc.LocalAudioTrack.create_audio_track(
                     self._track_name, self._audio_source

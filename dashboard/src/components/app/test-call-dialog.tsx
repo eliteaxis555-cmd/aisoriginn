@@ -56,6 +56,7 @@ export function TestCallDialog({
 
   const roomRef = React.useRef<Room | null>(null);
   const audioRef = React.useRef<HTMLDivElement | null>(null);
+  const audioReadyRef = React.useRef(false);
 
   const cleanup = React.useCallback(async () => {
     const room = roomRef.current;
@@ -79,6 +80,7 @@ export function TestCallDialog({
       setAgentPresent(false);
       setMuted(false);
       setAudioBlocked(false);
+      audioReadyRef.current = false;
       setForceRelay(false);
       return;
     }
@@ -92,6 +94,9 @@ export function TestCallDialog({
       });
       room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
         console.log("[test-call] track subscribed", track.kind, participant.identity);
+        if (track.kind === Track.Kind.Audio) {
+          audioReadyRef.current = true;
+        }
         if (track.kind === Track.Kind.Audio && audioRef.current) {
           const element = track.attach();
           element.autoplay = true;
@@ -204,6 +209,15 @@ export function TestCallDialog({
 
         // Advance the UI immediately; microphone and audio start in the background
         // so a slow permission prompt can never leave the dialog stuck on "Connecting".
+        let hasAudio = false;
+        for (const participant of room.remoteParticipants.values()) {
+          for (const publication of participant.trackPublications.values()) {
+            if (publication.kind === Track.Kind.Audio && publication.isSubscribed) {
+              hasAudio = true;
+            }
+          }
+        }
+        audioReadyRef.current = hasAudio;
         setAgentPresent(room.remoteParticipants.size > 0);
         setStatus("waiting");
 
@@ -250,8 +264,8 @@ export function TestCallDialog({
         const present = room.remoteParticipants.size > 0;
         setAgentPresent(present);
         setStatus((current) => {
-          if (current === "waiting" && present) return "live";
-          if (current === "live" && !present) return "waiting";
+          if (current === "waiting" && present && audioReadyRef.current) return "live";
+          if (current === "live" && (!present || !audioReadyRef.current)) return "waiting";
           return current;
         });
       }
@@ -337,7 +351,10 @@ export function TestCallDialog({
 
           <p className="text-center text-[11.5px] text-muted-foreground">
             {status === "connecting" && "Creating a LiveKit room and joining… the first connection can take 10–20s on some networks."}
-            {status === "waiting" && "You are in the room. The agent joins in a few seconds."}
+            {status === "waiting" &&
+              (agentPresent
+                ? "Agent joined — setting up audio… this can take a few seconds."
+                : "You are in the room. The agent joins in a few seconds.")}
             {status === "live" && "Speak in Telugu or English. The agent is listening."}
             {status === "ended" && "Call ended."}
             {status === "error" && "The call could not start."}
