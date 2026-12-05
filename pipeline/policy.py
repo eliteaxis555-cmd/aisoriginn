@@ -22,7 +22,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional
@@ -39,44 +38,6 @@ log = structlog.get_logger(__name__)
 MAX_FIELD_CLARIFICATIONS = max(
     1, int(os.environ.get("MAX_FIELD_CLARIFICATIONS", "3"))
 )
-
-# A plain "yes" / "no" is a valid answer to a yes-no qualification question.
-# The LLM extractor sometimes returns nothing for short answers ("అవును"),
-# which used to burn all clarification attempts and end the call early.
-_YES_NO_QUESTION_RE = re.compile(
-    r"(ఉన్నారా|ఉందా|కలిగి|అవునా|కావాలా|సిద్ధమా|అంగీకరిస్తున్నారా|ఇష్టమా)\s*[?？]?\s*$"
-)
-_YES_TOKENS = {
-    "అవును", "ఔను", "అవునండి", "అవును", "అవున", "yes", "yeah", "yep",
-    "correct", "true", "definitely", "sure",
-}
-_NO_TOKENS = {"లేదు", "లేదండి", "కాదు", "కాదండి", "no", "nope", "false", "never"}
-
-
-def implied_yes_no_answer(session: ConversationSession, field: str) -> Optional[str]:
-    """Return "అవును"/"లేదు" when the caller's last turn is a plain yes/no.
-
-    The check uses the question the agent actually asked (the LLM paraphrases
-    the configured question), falling back to the configured wording. Only
-    yes-no questions qualify, so a free-text field is never forced into a
-    boolean.
-    """
-    question = (session.last_question or "").strip()
-    if not question or not _YES_NO_QUESTION_RE.search(question):
-        question = (session.field_question(field) or "").strip()
-    if not question or not _YES_NO_QUESTION_RE.search(question):
-        return None
-    if not session.recent_turns:
-        return None
-    text = (session.recent_turns[-1].normalized_transcript or "").strip().lower()
-    tokens = re.findall(r"[\w\u0C00-\u0C7F]+", text)
-    if not tokens:
-        return None
-    if all(token in _YES_TOKENS for token in tokens):
-        return "అవును"
-    if all(token in _NO_TOKENS for token in tokens):
-        return "లేదు"
-    return None
 
 
 # ------------------------------------------------------------------------------
@@ -326,17 +287,7 @@ class PolicySelector:
 
         asked_field = session.next_missing_field
         if asked_field:
-            answered = (getattr(extraction, "custom_fields", None) or {}).get(asked_field)
-            if answered is None:
-                implied = implied_yes_no_answer(session, asked_field)
-                if implied is not None:
-                    log.info(
-                        "policy.custom_implied_yes_no",
-                        field=asked_field,
-                        value=implied,
-                    )
-                    session.update_custom_fact(asked_field, implied)
-                    answered = implied
+            answered = extraction.custom_fields.get(asked_field)
             if answered is not None:
                 session.reset_field_attempts(asked_field)
             else:

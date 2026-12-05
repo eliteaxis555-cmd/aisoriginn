@@ -347,18 +347,6 @@ _EMOJI_RE = re.compile(
     "[" "\U0001F300-\U0001FAFF" "\U00002700-\U000027BF" "\U0001F1E6-\U0001F1FF" "\U00002600-\U000026FF" "]+"
 )
 _BRACKETS_RE = re.compile(r"[()\[\]{}]")
-# The LLM sometimes slips a word from another script into a Telugu reply
-# (e.g. Korean "인가?"). Those characters are unpronounceable by the Telugu
-# voice, so drop them instead of letting Cartesia choke on the chunk.
-_FOREIGN_SCRIPT_RE = re.compile(
-    "["
-    "\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF"  # Hangul
-    "\u3040-\u30FF"  # Hiragana / Katakana
-    "\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF"  # CJK
-    "\u0E00-\u0E7F"  # Thai
-    "\u0600-\u06FF"  # Arabic
-    "]+"
-)
 _DASHES_RE = re.compile(r"[\u2013\u2014]")
 # Commas inside any number: 1,450 / 50,00,000 / 1,50,000
 _NUMBER_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
@@ -481,7 +469,6 @@ class OutputNormalizer:
 
         out = _MARKDOWN_RE.sub("", text)
         out = _EMOJI_RE.sub("", out)
-        out = _FOREIGN_SCRIPT_RE.sub("", out)
         out = _DASHES_RE.sub("-", out)
         out = _BRACKETS_RE.sub(" ", out)
 
