@@ -218,6 +218,7 @@ class CallLogger:
             "preferences": facts.preferences,
             "consent": facts.consent,
             "opted_out": facts.opted_out,
+            "custom_fields": dict(session.custom_facts),
             "qualification_status": qualification_code,
             "qualification_description": qualification_desc,
         }

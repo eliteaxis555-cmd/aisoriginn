@@ -314,6 +314,10 @@ def build_call_ended_payload(
         "timeline": facts.get("timeline"),
         "intent_score": _QUALIFICATION_INTENT.get(qualification, 20),
     }
+    # Per-agent qualification fields (the dashboard shows these on the call page).
+    custom_fields = facts.get("custom_fields")
+    if isinstance(custom_fields, dict):
+        extracted.update(custom_fields)
     extracted = {key: value for key, value in extracted.items() if value not in (None, "", [])}
 
     summary_parts = [

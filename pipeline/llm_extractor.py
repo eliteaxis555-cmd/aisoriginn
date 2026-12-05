@@ -277,17 +277,20 @@ def build_custom_extraction_prompt(fields: list[dict[str, Any]]) -> str:
         "Fields to extract:\n"
         + "\n".join(field_lines)
         + "\n\nRules:\n"
-        "1. Extract ONLY from the caller's current utterance. Never infer an answer from the agent's question.\n"
-        "2. The utterance may be Telugu, English, or mixed Tanglish. Understand both scripts.\n"
-        "3. If a field is not explicitly stated in this utterance, use null. Never guess.\n"
-        "4. For EVERY non-null field, copy the exact caller words that prove it into evidence.\n"
+        "1. Extract only facts stated by the caller in the current utterance. Do not invent facts.\n"
+        "2. The caller often answers with a short reply (అవును / లేదు / yes / no / a number / one word). "
+        "Resolve that reply against the last agent question and fill the field that question was asking. "
+        "Copy the caller's words as both the value and the evidence.\n"
+        "3. The utterance may be Telugu, English, or mixed Tanglish. Understand both scripts.\n"
+        "4. If a field is not answered in this utterance, use null. Never guess.\n"
+        "5. For EVERY non-null field, copy the exact caller words that prove it into evidence.\n"
         "   If you cannot quote evidence, set that field to null.\n"
-        "5. opted_out=true ONLY for an explicit request to stop contact:\n"
+        "6. opted_out=true ONLY for an explicit request to stop contact:\n"
         "   stop calling, do not call, remove me, unsubscribe, కాల్ చేయవద్దు, మళ్ళీ కాల్ చేయవద్దు.\n"
-        "6. goodbye=true when the caller clearly refuses the offer or ends the call:\n"
+        "7. goodbye=true when the caller clearly refuses the offer or ends the call:\n"
         "   not interested, no, don't want, వద్దు, అక్కర్లేదు, ఆసక్తి లేదు, bye, బై, goodbye, సెలవు.\n"
         "   If the caller says no to one option but keeps engaging (no, I want a villa), goodbye=null.\n"
-        "7. Output valid JSON only."
+        "8. Output valid JSON only."
     )
 
 
