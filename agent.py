@@ -100,6 +100,55 @@ structlog.configure(
 log = structlog.get_logger(__name__)
 
 
+def _patch_roomio_subscription_wait() -> None:
+    """Cap the audio-track subscription wait.
+
+    LiveKit's RoomIO publishes the agent's audio track and then waits for a
+    subscriber before it releases the first frame. If the browser never
+    subscribes (ICE/media issue, or a client that connects after the track is
+    published), the wait never resolves: Cartesia reports characters, but the
+    agent never enters "speaking" and the caller hears nothing. Cap the wait so
+    the agent starts speaking; if the subscriber arrives late it still gets the
+    audio from that point on.
+    """
+    try:
+        from livekit import rtc as _rtc
+        from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
+
+        async def _publish_track(self) -> None:
+            async with self._lock:
+                track = _rtc.LocalAudioTrack.create_audio_track(
+                    self._track_name, self._audio_source
+                )
+                self._publication = await self._room.local_participant.publish_track(
+                    track, self._publish_options
+                )
+                try:
+                    await asyncio.wait_for(
+                        self._publication.wait_for_subscription(),
+                        timeout=float(
+                            os.environ.get("ROOMIO_SUBSCRIPTION_TIMEOUT_S", "10")
+                        ),
+                    )
+                except asyncio.TimeoutError:
+                    log.warning(
+                        "roomio.subscription_timeout",
+                        timeout_s=float(
+                            os.environ.get("ROOMIO_SUBSCRIPTION_TIMEOUT_S", "10")
+                        ),
+                    )
+                if not self._subscribed_fut.done():
+                    self._subscribed_fut.set_result(None)
+
+        _ParticipantAudioOutput._publish_track = _publish_track
+        log.info("roomio.subscription_wait_capped")
+    except Exception as exc:
+        log.warning("roomio.patch_failed", error=str(exc))
+
+
+_patch_roomio_subscription_wait()
+
+
 def _as_ms(value: Any) -> Optional[float]:
     """Converts a LiveKit metrics value in seconds to milliseconds (None-safe)."""
     if value is None:

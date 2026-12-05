@@ -121,6 +121,7 @@ export function TestCallDialog({
       url: string,
       token: string,
       options?: { rtcConfig?: RTCConfiguration },
+      timeoutMs = 30000,
     ) => {
       await Promise.race([
         room.connect(url, token, options),
@@ -129,10 +130,10 @@ export function TestCallDialog({
             () =>
               reject(
                 new Error(
-                  "Timed out connecting to LiveKit after 30s. Check your network and try again.",
+                  `Timed out connecting to LiveKit after ${Math.round(timeoutMs / 1000)}s. Check your network and try again.`,
                 ),
               ),
-            30000,
+            timeoutMs,
           ),
         ),
       ]);
@@ -172,20 +173,28 @@ export function TestCallDialog({
           : undefined;
 
         try {
-          await connectWithTimeout(room, payload.url, payload.token, firstOptions);
+          await connectWithTimeout(room, payload.url, payload.token, firstOptions, 8000);
         } catch (firstError) {
           if (cancelled) return;
           if (forceRelay) throw firstError;
           // Some networks block direct UDP/ICE. LiveKit Cloud also exposes
-          // TURN; forcing relay is slower but usually connects.
+          // TURN; forcing relay is slower but usually connects. 8s is enough
+          // for a direct ICE attempt; waiting 30s made the agent publish its
+          // audio before the browser subscribed, so callers heard nothing.
           console.warn("[test-call] direct connection failed, retrying via TURN relay", firstError);
           roomRef.current = null;
           await room.disconnect().catch(() => undefined);
           room = makeRoom();
           roomRef.current = room;
-          await connectWithTimeout(room, payload.url, payload.token, {
-            rtcConfig: { iceTransportPolicy: "relay" },
-          });
+          await connectWithTimeout(
+            room,
+            payload.url,
+            payload.token,
+            {
+              rtcConfig: { iceTransportPolicy: "relay" },
+            },
+            20000,
+          );
         }
 
         if (cancelled) {
