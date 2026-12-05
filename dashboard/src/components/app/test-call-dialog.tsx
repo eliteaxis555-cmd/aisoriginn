@@ -52,7 +52,7 @@ export function TestCallDialog({
   const [meetUrl, setMeetUrl] = React.useState("");
   const [audioBlocked, setAudioBlocked] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
-  const [forceRelay, setForceRelay] = React.useState(false);
+  const [forceRelay, setForceRelay] = React.useState(true);
 
   const roomRef = React.useRef<Room | null>(null);
   const audioRef = React.useRef<HTMLDivElement | null>(null);
@@ -81,7 +81,7 @@ export function TestCallDialog({
       setMuted(false);
       setAudioBlocked(false);
       audioReadyRef.current = false;
-      setForceRelay(false);
+      setForceRelay(true);
       return;
     }
 
@@ -178,15 +178,13 @@ export function TestCallDialog({
           : undefined;
 
         try {
-          await connectWithTimeout(room, payload.url, payload.token, firstOptions, 8000);
+          await connectWithTimeout(room, payload.url, payload.token, firstOptions, 20000);
         } catch (firstError) {
           if (cancelled) return;
-          if (forceRelay) throw firstError;
-          // Some networks block direct UDP/ICE. LiveKit Cloud also exposes
-          // TURN; forcing relay is slower but usually connects. 8s is enough
-          // for a direct ICE attempt; waiting 30s made the agent publish its
-          // audio before the browser subscribed, so callers heard nothing.
-          console.warn("[test-call] direct connection failed, retrying via TURN relay", firstError);
+          if (!forceRelay) throw firstError;
+          // TURN relay is the reliable path on networks that block direct
+          // UDP/ICE. If relay itself fails, try a direct connection once.
+          console.warn("[test-call] relay connection failed, retrying direct", firstError);
           roomRef.current = null;
           await room.disconnect().catch(() => undefined);
           room = makeRoom();
@@ -195,10 +193,8 @@ export function TestCallDialog({
             room,
             payload.url,
             payload.token,
-            {
-              rtcConfig: { iceTransportPolicy: "relay" },
-            },
-            20000,
+            undefined,
+            8000,
           );
         }
 

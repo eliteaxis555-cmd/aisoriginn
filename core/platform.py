@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -75,6 +76,7 @@ class PlatformClient:
     # cache would be empty on every call and could not survive a dashboard
     # hiccup between calls.
     _CONFIG_CACHE: dict[str, dict[str, Any]] = {}
+    _CONFIG_CACHE_TS: dict[str, float] = {}
 
     def __init__(self, base_url: str, agent_id: str, secret: str, timeout: float = 5.0) -> None:
         self.enabled = True
@@ -126,6 +128,16 @@ class PlatformClient:
         if requested and requested != self.agent_id:
             params["agent_id"] = requested
         cache_key = requested or self.agent_id
+        # Reuse a very recent config so the greeting starts immediately on a
+        # retry. A cold dashboard fetch costs 2-5s, which made callers hang up
+        # before the agent said a word. Keep the TTL short so dashboard edits
+        # still apply within half a minute.
+        ttl_s = float(os.environ.get("AGENT_CONFIG_CACHE_TTL_S", "30"))
+        cached = self._CONFIG_CACHE.get(cache_key)
+        cached_at = self._CONFIG_CACHE_TS.get(cache_key, 0.0)
+        if cached is not None and (time.monotonic() - cached_at) < ttl_s:
+            log.debug("platform.config_fresh", agent_id=cache_key, age_ms=round((time.monotonic() - cached_at) * 1000))
+            return cached
         # The agent's whole personality lives in this response. Falling back to
         # .env defaults silently makes a test call sound like the wrong agent,
         # so retry once (a cold Next.js route can take longer than the timeout)
@@ -136,6 +148,7 @@ class PlatformClient:
                 response.raise_for_status()
                 payload = response.json()
                 self._CONFIG_CACHE[cache_key] = payload
+                self._CONFIG_CACHE_TS[cache_key] = time.monotonic()
                 return payload
             except Exception as exc:
                 if attempt == 2:
