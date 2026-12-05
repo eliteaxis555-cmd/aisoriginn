@@ -228,6 +228,19 @@ _DYNAMIC_CONTEXT_MARKER = "Current validated lead context:"
 async def _noop_tool() -> str:
     return ""
 
+
+def _is_tool_call_error(exc: BaseException) -> bool:
+    """True when Groq rejected a completion because gpt-oss called a tool."""
+    seen: set[int] = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current)
+        if "Tool choice is none" in text or "model called a tool" in text:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
 # Appended to every agent's prompt (dashboard prompt or built-in). These are
 # platform rules, not per-agent copy: they keep refusals from turning into
 # repeated questions and keep replies short enough to speak.
@@ -590,7 +603,7 @@ class TeluguRealEstateAgent(Agent):
                     emitted = True
                 yield chunk
         except Exception as exc:
-            if "Tool choice is none" not in str(exc):
+            if not _is_tool_call_error(exc):
                 raise
             log.warning("pipeline.llm_tool_hallucination", error=str(exc))
         if emitted:
