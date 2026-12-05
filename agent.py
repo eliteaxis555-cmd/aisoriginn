@@ -630,7 +630,30 @@ class TeluguRealEstateAgent(Agent):
         buffers streamed tokens into safe speech chunks and normalizes
         currency, numbers, BHK, area units, and times for Telugu speech.
         """
-        return Agent.default.tts_node(self, stream_normalize_for_tts(text), model_settings)
+        return Agent.default.tts_node(
+            self,
+            stream_normalize_for_tts(self._with_empty_reply_fallback(text)),
+            model_settings,
+        )
+
+    async def _with_empty_reply_fallback(self, text: AsyncIterable[str]):
+        """Never leave a caller in silence when the LLM call fails.
+
+        gpt-oss occasionally emits a stray tool-call token, Groq rejects the
+        completion, and the text stream ends with nothing. Speaking a short
+        "sorry, please repeat" is far better than dead air.
+        """
+        emitted = False
+        try:
+            async for chunk in text:
+                if chunk and chunk.strip():
+                    emitted = True
+                yield chunk
+        except Exception as exc:
+            log.warning("pipeline.llm_text_stream_failed", error=str(exc))
+        if not emitted:
+            log.warning("pipeline.empty_llm_reply_fallback")
+            yield "క్షమించండి, ఒకసారి మళ్లీ చెప్పండి?"
 
     async def sync_rolling_chat_ctx(self, max_exchanges: int = 2) -> None:
         """
