@@ -88,7 +88,7 @@ export function TestCallDialog({
     let cancelled = false;
 
     const makeRoom = (options?: RoomOptions) => {
-      const room = new Room({ adaptiveStream: true, dynacast: true, autoSubscribe: true, ...options });
+      const room = new Room({ adaptiveStream: true, dynacast: true, ...options });
       room.on(RoomEvent.TrackPublished, (publication, participant) => {
         console.log("[test-call] track published", publication.kind, participant.identity);
       });

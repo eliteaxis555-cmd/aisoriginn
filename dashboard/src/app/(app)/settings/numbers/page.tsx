@@ -6,6 +6,8 @@ import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { formatPhone } from "@/lib/format";
 import { AddNumberDialog } from "./add-number-dialog";
+import { InboundAgentSelect } from "./inbound-agent-select";
+import { livekitSipEndpoint } from "@/lib/livekit-sip";
 import {
   Table,
   TableBody,
@@ -24,6 +26,7 @@ export default async function NumbersSettingsPage() {
     getSessionContext(),
   ]);
   const canManage = ["owner", "admin"].includes(session.user.role);
+  const sipEndpoint = livekitSipEndpoint();
 
   return (
     <div className="space-y-4">
@@ -35,7 +38,7 @@ export default async function NumbersSettingsPage() {
               Caller IDs must be registered before they can be used in outbound campaigns.
             </p>
           </div>
-          {canManage ? <AddNumberDialog /> : null}
+          {canManage ? <AddNumberDialog agents={agents.map((agent) => ({ id: agent.id, name: agent.name }))} /> : null}
         </CardHeader>
         <CardContent className="px-0 pb-1">
           <Table>
@@ -46,6 +49,7 @@ export default async function NumbersSettingsPage() {
                 <TableHead>Direction</TableHead>
                 <TableHead>Caller ID</TableHead>
                 <TableHead>Inbound agent</TableHead>
+                <TableHead>Routing</TableHead>
                 <TableHead className="pr-5 text-right">Status</TableHead>
               </TableRow>
             </TableHeader>
@@ -80,8 +84,26 @@ export default async function NumbersSettingsPage() {
                       </span>
                     )}
                   </TableCell>
-                  <TableCell className="text-[11.5px] text-muted-foreground">
-                    {agents.find((agent) => agent.id === number.inbound_agent_id)?.name ?? "—"}
+                  <TableCell>
+                    <InboundAgentSelect
+                      numberId={number.id}
+                      value={number.inbound_agent_id}
+                      agents={agents.map((agent) => ({ id: agent.id, name: agent.name }))}
+                      disabled={!canManage || number.direction === "outbound"}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    {number.direction === "outbound" ? (
+                      <span className="text-[11px] text-subtle-foreground">Outbound only</span>
+                    ) : number.sip_trunk_ref ? (
+                      <span className="flex items-center gap-1 text-[11px] text-success-foreground">
+                        <CheckCircle2 className="size-3" /> Connected
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
+                        <ShieldAlert className="size-3" /> Not connected
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell className="pr-5 text-right">
                     <Badge tone={number.status === "active" ? "success" : "muted"} size="sm">
@@ -104,6 +126,19 @@ export default async function NumbersSettingsPage() {
           <p>• Unregistered numbers are blocked in the campaign wizard so you cannot launch by mistake.</p>
           <p>• Inbound numbers route to one agent each and are available 24/7 unless a window is set.</p>
           <p>• Keep per-number usage below provider limits; the engine queues calls when concurrency is reached.</p>
+          {sipEndpoint ? (
+            <div className="mt-3 rounded-md border border-border bg-surface-muted/40 px-3 py-2.5">
+              <p className="text-[11px] font-medium text-foreground">Inbound setup</p>
+              <p className="mt-1">
+                In your SIP provider, point the number&apos;s inbound trunk to:
+              </p>
+              <p className="mt-1 font-mono text-[11px] text-foreground">{sipEndpoint}</p>
+              <p className="mt-1">
+                Then choose the agent in the <span className="font-medium text-foreground">Inbound agent</span> column.
+                We create the LiveKit inbound trunk and dispatch rule for you.
+              </p>
+            </div>
+          ) : null}
         </CardContent>
       </Card>
     </div>

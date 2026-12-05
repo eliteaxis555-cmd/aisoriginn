@@ -27,7 +27,11 @@ import {
 } from "@/components/ui/select";
 import { createPhoneNumberAction } from "./actions";
 
-export function AddNumberDialog() {
+export function AddNumberDialog({
+  agents,
+}: {
+  agents: { id: string; name: string }[];
+}) {
   const router = useRouter();
   const [open, setOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -37,6 +41,7 @@ export function AddNumberDialog() {
     provider: "vobiz",
     direction: "both" as "inbound" | "outbound" | "both",
     callerIdRegistered: true,
+    inboundAgentId: "",
   });
 
   const submit = async () => {
@@ -49,7 +54,14 @@ export function AddNumberDialog() {
     }
     toast.success(result.message);
     setOpen(false);
-    setForm({ e164: "", label: "", provider: "vobiz", direction: "both", callerIdRegistered: true });
+    setForm({
+      e164: "",
+      label: "",
+      provider: "vobiz",
+      direction: "both",
+      callerIdRegistered: true,
+      inboundAgentId: "",
+    });
     router.refresh();
   };
 
@@ -125,6 +137,33 @@ export function AddNumberDialog() {
               </Select>
             </div>
           </div>
+
+          {form.direction !== "outbound" ? (
+            <div className="space-y-1.5">
+              <Label>Inbound agent</Label>
+              <Select
+                value={form.inboundAgentId || "__none"}
+                onValueChange={(value) =>
+                  setForm({ ...form, inboundAgentId: value === "__none" ? "" : value })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Choose the agent that answers" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none">Not connected</SelectItem>
+                  {agents.map((agent) => (
+                    <SelectItem key={agent.id} value={agent.id}>
+                      {agent.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <FieldHint>
+                Inbound calls are routed to this agent. Leave empty to add the number first and connect it later.
+              </FieldHint>
+            </div>
+          ) : null}
 
           <label className="flex items-center justify-between rounded-md border border-border px-3 py-2.5">
             <span>

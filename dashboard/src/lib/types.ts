@@ -112,7 +112,9 @@ export interface PhoneNumber {
   e164: string;
   label: string | null;
   provider: string;
+  provider_ref?: string | null;
   direction: "inbound" | "outbound" | "both";
+  sip_trunk_ref?: string | null;
   caller_id_registered: boolean;
   status: string;
   inbound_agent_id: string | null;
