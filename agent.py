@@ -260,10 +260,7 @@ class TeluguRealEstateAgent(Agent):
     ) -> None:
         system_instructions = instructions_override or context_builder.build_system_prompt()
         super().__init__(
-            instructions=f"{system_instructions.rstrip()}\n\n{PLATFORM_RULES}",
-            # Placeholder tool: keeps Groq's tool parser valid when gpt-oss emits
-            # a stray tool-call token. It is never meant to be used.
-            tools=[_noop_tool],
+            instructions=f"{system_instructions.rstrip()}\n\n{PLATFORM_RULES}"
         )
 
         self._session = session
@@ -549,12 +546,12 @@ class TeluguRealEstateAgent(Agent):
         except Exception as exc:
             log.warning("pipeline.context_injection_failed", error=str(exc))
         # gpt-oss occasionally emits a tool-call token even though this agent
-        # defines zero tools. Groq rejects that when tool_choice is "none"
-        # ("Tool choice is none, but model called a tool") and the whole turn
-        # can end silent. Give the request one harmless placeholder tool so the
-        # stray call is accepted and executed as a no-op.
+        # defines zero tools. Groq rejects that completion ("Tool choice is
+        # none, but model called a tool") and the turn can end silent. Keep the
+        # normal request tool-free (so the model does not call a placeholder on
+        # every turn) and only retry with a placeholder tool if the first
+        # attempt produced nothing.
         if not tools:
-            tools = [*tools, _noop_tool]
             model_settings = replace(model_settings, tool_choice="auto")
         log.info(
             "llm.request",
@@ -566,7 +563,47 @@ class TeluguRealEstateAgent(Agent):
             ][:8],
             tool_choice=str(getattr(model_settings, "tool_choice", None)),
         )
-        return Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+        stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+        if tools:
+            return stream
+        return self._retry_with_placeholder_tool(stream, chat_ctx, model_settings)
+
+    async def _retry_with_placeholder_tool(
+        self,
+        stream: AsyncIterable[Any],
+        chat_ctx: lk_llm.ChatContext,
+        model_settings: Any,
+    ):
+        """Retry a tool-free completion that Groq rejected with a no-op tool.
+
+        Normal turns never see the placeholder tool, so they keep their full
+        speed. Only the rare turn where gpt-oss emits a stray tool call pays for
+        the extra attempt, and it now produces a reply instead of silence.
+        """
+        emitted = False
+        try:
+            async for chunk in stream:
+                delta = getattr(chunk, "delta", None)
+                if delta is not None and (
+                    getattr(delta, "content", None) or getattr(delta, "tool_calls", None)
+                ):
+                    emitted = True
+                yield chunk
+        except Exception as exc:
+            if "Tool choice is none" not in str(exc):
+                raise
+            log.warning("pipeline.llm_tool_hallucination", error=str(exc))
+        if emitted:
+            return
+        log.warning("pipeline.llm_empty_retry_with_placeholder")
+        retry = Agent.default.llm_node(
+            self,
+            chat_ctx,
+            [_noop_tool],
+            replace(model_settings, tool_choice="auto"),
+        )
+        async for chunk in retry:
+            yield chunk
 
     def _inject_fresh_context(self, chat_ctx: lk_llm.ChatContext) -> None:
         """Replace the dynamic-context message with the current facts + partial speculation."""
