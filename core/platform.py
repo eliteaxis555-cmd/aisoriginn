@@ -70,14 +70,15 @@ def resolve_context(job_metadata: Optional[str], room_metadata: Optional[str], r
 
 
 class PlatformClient:
+    # Shared across the per-call client instances in the same worker process.
+    # The worker creates a new PlatformClient for every job, so an instance
+    # cache would be empty on every call and could not survive a dashboard
+    # hiccup between calls.
+    _CONFIG_CACHE: dict[str, dict[str, Any]] = {}
+
     def __init__(self, base_url: str, agent_id: str, secret: str, timeout: float = 5.0) -> None:
         self.enabled = True
         self.agent_id = agent_id
-        # Last successful config per agent. The dashboard is the source of
-        # truth; if it is briefly unreachable we must keep using the agent's
-        # real config instead of silently falling back to .env defaults (which
-        # means the wrong prompt and the wrong provider key).
-        self._config_cache: dict[str, dict[str, Any]] = {}
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {secret}"},
@@ -89,7 +90,6 @@ class PlatformClient:
         instance = cls.__new__(cls)
         instance.enabled = False
         instance.agent_id = ""
-        instance._config_cache = {}
         instance._client = None  # type: ignore[assignment]
         return instance
 
@@ -135,11 +135,11 @@ class PlatformClient:
                 response = await self._client.get("/api/agent/v1/config", params=params)
                 response.raise_for_status()
                 payload = response.json()
-                self._config_cache[cache_key] = payload
+                self._CONFIG_CACHE[cache_key] = payload
                 return payload
             except Exception as exc:
                 if attempt == 2:
-                    cached = self._config_cache.get(cache_key)
+                    cached = self._CONFIG_CACHE.get(cache_key)
                     if cached is not None:
                         log.warning(
                             "platform.config_cached",
