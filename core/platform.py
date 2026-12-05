@@ -73,6 +73,11 @@ class PlatformClient:
     def __init__(self, base_url: str, agent_id: str, secret: str, timeout: float = 5.0) -> None:
         self.enabled = True
         self.agent_id = agent_id
+        # Last successful config per agent. The dashboard is the source of
+        # truth; if it is briefly unreachable we must keep using the agent's
+        # real config instead of silently falling back to .env defaults (which
+        # means the wrong prompt and the wrong provider key).
+        self._config_cache: dict[str, dict[str, Any]] = {}
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {secret}"},
@@ -84,6 +89,7 @@ class PlatformClient:
         instance = cls.__new__(cls)
         instance.enabled = False
         instance.agent_id = ""
+        instance._config_cache = {}
         instance._client = None  # type: ignore[assignment]
         return instance
 
@@ -119,16 +125,28 @@ class PlatformClient:
         requested = (agent_id or "").strip()
         if requested and requested != self.agent_id:
             params["agent_id"] = requested
+        cache_key = requested or self.agent_id
         # The agent's whole personality lives in this response. Falling back to
         # .env defaults silently makes a test call sound like the wrong agent,
-        # so retry once (a cold Next.js route can take longer than the timeout).
+        # so retry once (a cold Next.js route can take longer than the timeout)
+        # and then reuse the last good config for this agent.
         for attempt in (1, 2):
             try:
                 response = await self._client.get("/api/agent/v1/config", params=params)
                 response.raise_for_status()
-                return response.json()
+                payload = response.json()
+                self._config_cache[cache_key] = payload
+                return payload
             except Exception as exc:
                 if attempt == 2:
+                    cached = self._config_cache.get(cache_key)
+                    if cached is not None:
+                        log.warning(
+                            "platform.config_cached",
+                            error=str(exc),
+                            agent_id=cache_key,
+                        )
+                        return cached
                     log.warning("platform.config_failed", error=str(exc))
                     return None
                 await asyncio.sleep(0.5)

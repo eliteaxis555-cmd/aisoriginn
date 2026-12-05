@@ -86,8 +86,12 @@ export function TestCallDialog({
     let cancelled = false;
 
     const makeRoom = (options?: RoomOptions) => {
-      const room = new Room({ adaptiveStream: true, dynacast: true, ...options });
-      room.on(RoomEvent.TrackSubscribed, (track) => {
+      const room = new Room({ adaptiveStream: true, dynacast: true, autoSubscribe: true, ...options });
+      room.on(RoomEvent.TrackPublished, (publication, participant) => {
+        console.log("[test-call] track published", publication.kind, participant.identity);
+      });
+      room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+        console.log("[test-call] track subscribed", track.kind, participant.identity);
         if (track.kind === Track.Kind.Audio && audioRef.current) {
           const element = track.attach();
           element.autoplay = true;

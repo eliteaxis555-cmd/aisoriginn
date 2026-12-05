@@ -1261,7 +1261,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 grace_ms=_env_int("LLM_EXTRACTION_GRACE_MS", 0),
                 timeout_ms=_env_int("LLM_EXTRACTION_TIMEOUT_MS", 2500),
                 max_inflight=_env_int("LLM_EXTRACTION_MAX_INFLIGHT", 2),
-                start_delay_ms=_env_int("LLM_EXTRACTION_START_DELAY_MS", 800),
+                start_delay_ms=_env_int("LLM_EXTRACTION_START_DELAY_MS", 2000),
                 on_done=agent._merge_llm_extraction,
             )
             log.info(
