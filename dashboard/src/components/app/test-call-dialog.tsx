@@ -52,7 +52,7 @@ export function TestCallDialog({
   const [meetUrl, setMeetUrl] = React.useState("");
   const [audioBlocked, setAudioBlocked] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
-  const [forceRelay, setForceRelay] = React.useState(false);
+  const [forceRelay, setForceRelay] = React.useState(true);
 
   const roomRef = React.useRef<Room | null>(null);
   const audioRef = React.useRef<HTMLDivElement | null>(null);
@@ -79,7 +79,7 @@ export function TestCallDialog({
       setAgentPresent(false);
       setMuted(false);
       setAudioBlocked(false);
-      setForceRelay(false);
+      setForceRelay(true);
       return;
     }
 
