@@ -42,14 +42,16 @@ from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
-    PreemptiveGenerationOptions,
     SessionConnectOptions,
     StopResponse,
     WorkerOptions,
     cli,
     llm as lk_llm,
 )
-from livekit.plugins import cartesia, openai, silero, soniox  # soniox kept for later
+from livekit.plugins import cartesia, openai, silero, soniox
+from livekit.agents.voice.agent_session import TurnHandlingOptions
+
+from providers.soniox_v6 import SonioxV6STT
 
 # Internal Phase 1 modules (Normalizer, Policy, Session, Latency)
 from core.session import AgentFacts, ConversationSession, QualificationField
@@ -176,6 +178,24 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("true", "1", "yes", "on")
 
 
+# Groq accepts different reasoning_effort values per model family. Qwen accepts
+# "none" (and that is what makes it fast), but gpt-oss rejects "none" with an
+# HTTP 400, so switching the dashboard model must not reuse the Qwen value.
+_GPT_OSS_EFFORTS = {"low", "medium", "high"}
+
+
+def _resolve_reasoning_effort(model: str, requested: str) -> Optional[str]:
+    """Returns a reasoning effort the selected model actually accepts."""
+    name = (model or "").lower()
+    wanted = (requested or "").strip().lower()
+    if "gpt-oss" in name:
+        return wanted if wanted in _GPT_OSS_EFFORTS else "low"
+    if "qwen" in name:
+        return wanted or "none"
+    return None if not wanted else wanted
+
+
+
 def _install_hybrid_equivalence() -> None:
     """
     Replace ONLY LiveKit's partial-vs-final comparison with the hybrid check.
@@ -212,7 +232,7 @@ _STAGE_TO_FIELD: dict[str, str] = {
 # Pre-recorded / Default welcome greeting in Telugu. Used only when an agent
 # has no first_message configured; keep it neutral so a new agent does not
 # introduce itself as a real-estate assistant.
-GREETING_TEXT = "నమస్కారం! నేను మీ అసిస్టెంట్ మాట్లాడుతున్నాను. మీకు సహాయం చేయడానికి ఒక నిమిషం సమయం ఉందా?"
+GREETING_TEXT = "నమస్కారం! మీకు ఏ ప్రాంతంలో ఇల్లు కావాలి?"
 _DYNAMIC_CONTEXT_MARKER = "Current validated lead context:"
 
 
@@ -248,7 +268,8 @@ PLATFORM_RULES = """Platform conversation rules (always follow these):
 - If the caller says no, not interested, don't want it, stop, వద్దు, అక్కర్లేదు, or asks not to be called: do not ask the next qualification question. Acknowledge briefly, say a short goodbye in Telugu, and end the conversation.
 - Never repeat a question the caller has already answered or refused.
 - Ask at most one question per reply, in one short spoken sentence.
-- Stay in Telugu unless the caller speaks English."""
+- Reply only in Telugu. Never use Chinese, Japanese, Korean, or English words, except proper names and technical terms the caller actually said.
+- If the caller asks a question, answer it in one short Telugu sentence first, then ask the next qualification question. Never ignore their question."""
 
 
 class TeluguRealEstateAgent(Agent):
@@ -291,6 +312,8 @@ class TeluguRealEstateAgent(Agent):
         # Which turn last wrote each fact. Prevents an old background extraction
         # from overwriting a newer explicit answer.
         self._fact_sources: dict[str, int] = {}
+        # Optional Soniox stt-rt-v6 agent-text bridge (set at session build time).
+        self._soniox_send_agent_text: Optional[Any] = None
 
     def _stable_prompt(self) -> str:
         """Dashboard prompt plus platform rules (stable for Groq prefix caching)."""
@@ -565,7 +588,12 @@ class TeluguRealEstateAgent(Agent):
         # every turn) and only retry with a placeholder tool if the first
         # attempt produced nothing.
         if not tools:
-            model_settings = replace(model_settings, tool_choice="auto")
+            # Qwen does not need a tool-choice hint when there are zero tools;
+            # "auto" made it emit empty/tool-call-like first attempts, which then
+            # triggered the placeholder retry and wasted 150-400 ms.
+            model_name = str(getattr(self._agent_session.llm, "model", "") or "")
+            choice = "none" if "qwen" in model_name.lower() else "auto"
+            model_settings = replace(model_settings, tool_choice=choice)
         log.info(
             "llm.request",
             tool_count=len(tools),
@@ -700,8 +728,34 @@ class TeluguRealEstateAgent(Agent):
         Chunk-based output normalization before Cartesia TTS:
         buffers streamed tokens into safe speech chunks and normalizes
         currency, numbers, BHK, area units, and times for Telugu speech.
+
+        The same normalized chunks are mirrored to Soniox (stt-rt-v6 agent
+        text input) so the recogniser knows what the agent just asked. This is
+        fire-and-forget and cannot delay or break synthesis.
         """
-        return Agent.default.tts_node(self, stream_normalize_for_tts(text), model_settings)
+        return Agent.default.tts_node(
+            self, self._stream_with_agent_text(text), model_settings
+        )
+
+    async def _stream_with_agent_text(self, text: AsyncIterable[str]):
+        sender = self._soniox_send_agent_text
+        turn_open = False
+        try:
+            async for chunk in stream_normalize_for_tts(text):
+                if sender is not None and chunk:
+                    if not turn_open:
+                        turn_open = True
+                    try:
+                        sender(chunk, end_of_segment=False)
+                    except Exception as exc:  # pragma: no cover - defensive
+                        log.debug("stt.agent_text_send_failed", error=str(exc))
+                yield chunk
+        finally:
+            if sender is not None and turn_open:
+                try:
+                    sender("", end_of_segment=True)
+                except Exception:
+                    pass
 
     async def sync_rolling_chat_ctx(self, max_exchanges: int = 2) -> None:
         """
@@ -725,6 +779,17 @@ class TeluguRealEstateAgent(Agent):
         ]
         # Keep only the last max_exchanges (user + assistant pairs = 2 * max_exchanges)
         trimmed_dialogue = dialogue_items[-(max_exchanges * 2) :] if max_exchanges > 0 else []
+        # Drop degenerate one-word assistant turns ("మ", "మీ"). If they stay in
+        # the rolling context, the model mimics them and keeps replying with a
+        # single syllable on every following turn.
+        trimmed_dialogue = [
+            item
+            for item in trimmed_dialogue
+            if not (
+                getattr(item, "role", None) == "assistant"
+                and len((getattr(item, "text_content", None) or "").strip()) < 8
+            )
+        ]
 
         # Preserve LiveKit's single stable instructions system message at index 0 if present,
         # otherwise insert SYSTEM_PROMPT once.
@@ -1224,25 +1289,49 @@ async def entrypoint(ctx: JobContext) -> None:
             )
         )
     else:
-        stt_model = str(stt_cfg.get("model") or "stt-rt-v5")
+        stt_model = str(stt_cfg.get("model") or os.environ.get("SONIOX_MODEL", "stt-rt-v6"))
+        # stt-rt-v5 is deprecated (Soniox removes it 2026-12-15) and has slower
+        # semantic endpointing. Treat a dashboard value of v5 as v6 unless the
+        # operator explicitly opts out, so an old saved draft cannot pin us to v5.
+        if stt_model == "stt-rt-v5" and not _env_bool("SONIOX_ALLOW_V5", False):
+            stt_model = "stt-rt-v6"
         soniox_base_url = os.environ.get("SONIOX_BASE_URL", "wss://stt-rt.in.soniox.com/transcribe-websocket")
-        soniox_endpoint_ms = max(500, min(3000, int(os.environ.get("SONIOX_ENDPOINT_DELAY_MS", "500"))))
-        log.info("stt.provider_selected", provider="soniox", model=stt_model, language=stt_language)
+        soniox_endpoint_ms = max(500, min(3000, int(os.environ.get("SONIOX_ENDPOINT_DELAY_MS", "800"))))
+        soniox_sensitivity = max(
+            -1.0, min(1.0, float(os.environ.get("SONIOX_ENDPOINT_SENSITIVITY", "0.6")))
+        )
+        soniox_latency_level = max(
+            0, min(3, int(os.environ.get("SONIOX_ENDPOINT_LATENCY_LEVEL", "3")))
+        )
+        soniox_agent_text = _env_bool("SONIOX_AGENT_TEXT_INPUT", True)
+        log.info(
+            "stt.provider_selected",
+            provider="soniox",
+            model=stt_model,
+            language=stt_language,
+            endpoint_delay_ms=soniox_endpoint_ms,
+            endpoint_sensitivity=soniox_sensitivity,
+            endpoint_latency_level=soniox_latency_level,
+            agent_text_input=soniox_agent_text,
+        )
         stt_provider = await asyncio.to_thread(
-            lambda: soniox.STT(
+            lambda: SonioxV6STT(
                 api_key=soniox_key,
                 base_url=soniox_base_url,
+                enable_agent_text_input=soniox_agent_text,
                 params=soniox.stt.STTOptions(
                     model=stt_model,
                     language_hints=[stt_language, "en"],
                     max_endpoint_delay_ms=soniox_endpoint_ms,
+                    endpoint_sensitivity=soniox_sensitivity,
+                    endpoint_latency_adjustment_level=soniox_latency_level,
                 ),
             )
         )
 
     # LLM: Groq (OpenAI-compatible). The dashboard can change model, temperature
     # and max tokens; prompt caching is automatic for supported models.
-    llm_model = str(llm_cfg.get("model") or os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"))
+    llm_model = str(llm_cfg.get("model") or os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b"))
     llm_kwargs: dict[str, Any] = {
         "model": llm_model,
         "api_key": groq_key,
@@ -1250,9 +1339,16 @@ async def entrypoint(ctx: JobContext) -> None:
         "temperature": float(llm_cfg.get("temperature", os.environ.get("GROQ_TEMPERATURE", "0.6"))),
         "max_completion_tokens": int(llm_cfg.get("max_tokens", os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "512"))),
     }
-    reasoning_effort = os.environ.get("GROQ_REASONING_EFFORT", "low").strip()
-    if reasoning_effort and "gpt-oss" in llm_model:
+    reasoning_effort = _resolve_reasoning_effort(
+        llm_model, os.environ.get("GROQ_REASONING_EFFORT", "none")
+    )
+    if reasoning_effort:
         llm_kwargs["reasoning_effort"] = reasoning_effort
+    # Groq returns reasoning tokens in `message.reasoning` unless this is off.
+    # They do not reach the caller, but they still consume latency and TPM.
+    include_reasoning = _env_bool("GROQ_INCLUDE_REASONING", False)
+    if not include_reasoning:
+        llm_kwargs["extra_body"] = {"include_reasoning": False}
     llm_provider = await asyncio.to_thread(lambda: openai.LLM(**llm_kwargs))
     log.info(
         "llm.provider_selected",
@@ -1260,6 +1356,8 @@ async def entrypoint(ctx: JobContext) -> None:
         model=llm_model,
         temperature=llm_kwargs["temperature"],
         max_tokens=llm_kwargs["max_completion_tokens"],
+        reasoning_effort=llm_kwargs.get("reasoning_effort"),
+        include_reasoning=include_reasoning,
     )
 
     # TTS: Cartesia. The dashboard stores the voice id; a display name falls
@@ -1287,36 +1385,61 @@ async def entrypoint(ctx: JobContext) -> None:
     log.info("tts.provider_selected", provider="cartesia", voice=voice, emotion=tts_emotion)
 
     # VAD: Silero Voice Activity Detector (model load is blocking; keep it off
-    # the audio loop).
-    vad_provider = await asyncio.to_thread(silero.VAD.load)
+    # the audio loop). Phone lines are 8 kHz and noisy, so the defaults are
+    # tuned for telephony instead of clean desktop microphones:
+    #   - 0.55 s silence was the single largest fixed delay in every turn.
+    #   - 0.6 activation threshold + 0.15 s minimum speech rejects carrier hiss.
+    vad_min_silence = float(os.environ.get("VAD_MIN_SILENCE_DURATION", "0.20"))
+    vad_prefix_padding = float(os.environ.get("VAD_PREFIX_PADDING_DURATION", "0.30"))
+    vad_min_speech = float(os.environ.get("VAD_MIN_SPEECH_DURATION", "0.15"))
+    vad_threshold = float(os.environ.get("VAD_ACTIVATION_THRESHOLD", "0.60"))
+    vad_provider = await asyncio.to_thread(
+        lambda: silero.VAD.load(
+            min_silence_duration=vad_min_silence,
+            prefix_padding_duration=vad_prefix_padding,
+            min_speech_duration=vad_min_speech,
+            activation_threshold=vad_threshold,
+        )
+    )
+    log.info(
+        "vad.applied",
+        min_silence_duration=vad_min_silence,
+        prefix_padding_duration=vad_prefix_padding,
+        min_speech_duration=vad_min_speech,
+        activation_threshold=vad_threshold,
+    )
 
     # 4. Create LiveKit 1.x AgentSession with dashboard behavior settings
     sensitivity = str(behavior_cfg.get("turn_sensitivity") or "medium").lower()
     endpoint_map = {"low": (0.6, 0.9), "medium": (0.3, 0.5), "high": (0.2, 0.35)}
     default_min, default_max = endpoint_map.get(sensitivity, (0.35, 0.6))
-    min_endpointing = float(os.environ.get("MIN_ENDPOINTING_DELAY") or default_min)
-    max_endpointing = float(os.environ.get("MAX_ENDPOINTING_DELAY") or default_max)
-    min_interruption_duration = float(os.environ.get("MIN_INTERRUPTION_DURATION", "0.7"))
-    min_interruption_words = int(os.environ.get("MIN_INTERRUPTION_WORDS", "2"))
+    # With turn_detection="stt" Soniox already waited for its semantic <end>.
+    # Any extra endpointing delay is added latency, so the floor is 0. Soniox's
+    # own max_endpoint_delay_ms still bounds how long a slow talker can hold us.
+    min_endpointing = float(os.environ.get("MIN_ENDPOINTING_DELAY") or 0.0)
+    max_endpointing = float(os.environ.get("MAX_ENDPOINTING_DELAY") or 1.0)
+    min_interruption_duration = float(os.environ.get("MIN_INTERRUPTION_DURATION", "0.5"))
+    min_interruption_words = int(os.environ.get("MIN_INTERRUPTION_WORDS", "1"))
     allow_interruptions = bool(behavior_cfg.get("interruption_allowed", True))
     max_call_seconds = int(platform_agent_cfg.get("max_call_seconds") or 600)
     silence_timeout = float(behavior_cfg.get("silence_timeout_seconds") or 0) or None
     silence_message = str(behavior_cfg.get("silence_message") or "").strip()
+
+    turn_mode_raw = str(os.environ.get("TURN_DETECTION_MODE", "stt")).strip().lower()
+    if turn_mode_raw in ("stt", "vad", "manual"):
+        turn_detection_mode: Any = turn_mode_raw
+    else:
+        turn_detection_mode = None
     log.info(
         "behavior.applied",
         sensitivity=sensitivity,
+        turn_detection=turn_detection_mode,
         allow_interruptions=allow_interruptions,
         max_call_seconds=max_call_seconds,
         silence_timeout=silence_timeout,
     )
     preemptive_enabled = os.environ.get("PREEMPTIVE_GENERATION", "true").lower() in ("true", "1", "yes")
     preemptive_tts_enabled = os.environ.get("PREEMPTIVE_TTS", "false").lower() in ("true", "1", "yes")
-    preemptive_opts = PreemptiveGenerationOptions(
-        enabled=preemptive_enabled,
-        preemptive_tts=preemptive_tts_enabled,
-        max_speech_duration=10.0,
-        max_retries=3,
-    )
     # A preemptive call can be rejected by Groq (gpt-oss sometimes emits a tool
     # call even with tool_choice="none"). LiveKit's default 3 retries turn that
     # into a 6-7s stall. Cap it so a bad preemptive call falls back to the
@@ -1331,18 +1454,35 @@ async def entrypoint(ctx: JobContext) -> None:
         max_retry=llm_conn_options.max_retry,
         retry_interval=llm_conn_options.retry_interval,
     )
+    turn_handling = TurnHandlingOptions(
+        turn_detection=turn_detection_mode,
+        endpointing={
+            "mode": "fixed",
+            "min_delay": min_endpointing,
+            "max_delay": max_endpointing,
+        },
+        interruption={
+            "enabled": allow_interruptions,
+            "mode": "vad",
+            "discard_audio_if_uninterruptible": True,
+            "min_duration": min_interruption_duration,
+            "min_words": min_interruption_words,
+            "resume_false_interruption": True,
+        },
+        preemptive_generation={
+            "enabled": preemptive_enabled,
+            "preemptive_tts": preemptive_tts_enabled,
+            "max_speech_duration": 10.0,
+            "max_retries": 3,
+        },
+    )
     session_voice = AgentSession(
         stt=stt_provider,
         llm=llm_provider,
         tts=tts_provider,
         vad=vad_provider,
-        allow_interruptions=allow_interruptions,
-        min_interruption_duration=min_interruption_duration,
-        min_interruption_words=min_interruption_words,
-        min_endpointing_delay=min_endpointing,
-        max_endpointing_delay=max_endpointing,
         user_away_timeout=silence_timeout,
-        preemptive_generation=preemptive_opts,
+        turn_handling=turn_handling,
         conn_options=SessionConnectOptions(llm_conn_options=llm_conn_options),
     )
 
@@ -1358,6 +1498,8 @@ async def entrypoint(ctx: JobContext) -> None:
         call_logger=call_logger,
         instructions_override=system_prompt or None,
     )
+    if isinstance(stt_provider, SonioxV6STT) and stt_provider.agent_text_enabled:
+        agent._soniox_send_agent_text = stt_provider.send_agent_text
 
     # 5b. Async LLM fact extraction. Disabled automatically if the key is
     # missing or initialization fails — the regex path still works, so a flaky

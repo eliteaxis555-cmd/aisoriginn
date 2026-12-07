@@ -27,13 +27,13 @@ const FIELDS = [
   {
     key: "groq" as const,
     label: "Groq API key",
-    hint: "Used by the language model (openai/gpt-oss-20b) and Whisper fallback.",
+    hint: "Used by the language model (openai/gpt-oss-120b, openai/gpt-oss-20b) and Whisper fallback.",
     placeholder: "gsk_…",
   },
   {
     key: "soniox" as const,
     label: "Soniox API key",
-    hint: "Telugu speech to text (stt-rt-v5).",
+    hint: "Telugu speech to text (stt-rt-v6).",
     placeholder: "…",
   },
   {
@@ -166,7 +166,7 @@ export function ProviderKeysForm({ status: initialStatus }: { status: ProviderKe
           <p className="text-[13.5px] font-semibold">Supported providers</p>
         </CardHeader>
         <CardContent className="grid gap-2 text-[11.5px] text-muted-foreground sm:grid-cols-2">
-          <p>• Speech to text: Soniox `stt-rt-v5` or Groq Whisper.</p>
+          <p>• Speech to text: Soniox `stt-rt-v6` or Groq Whisper.</p>
           <p>• Language model: Groq `openai/gpt-oss-20b`, `llama-3.3-70b-versatile`.</p>
           <p>• Text to speech: Cartesia `sonic-3.5`.</p>
           <p>• Media: LiveKit Cloud.</p>

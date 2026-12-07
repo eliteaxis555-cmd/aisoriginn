@@ -120,12 +120,12 @@ function toRow(input: AgentSaveInput) {
     variables: cleanVariables(input.variables),
     stt: {
       provider: input.stt?.provider || "soniox",
-      model: input.stt?.model || "stt-rt-v5",
+      model: input.stt?.model || "stt-rt-v6",
       language: input.stt?.language || "te",
     },
     llm: {
       provider: input.llm?.provider || "groq",
-      model: input.llm?.model || "openai/gpt-oss-20b",
+      model: input.llm?.model || "qwen/qwen3.8-27b",
       temperature: numberOr(input.llm?.temperature, 0.6, 0, 2),
       max_tokens: Math.round(numberOr(input.llm?.max_tokens, 512, 32, 4096)),
     },
@@ -239,8 +239,8 @@ export async function createAgentAction(input: {
       disclosure_text: input.disclosure.trim(),
       system_prompt: input.prompt,
       variables: [],
-      stt: { provider: "soniox", model: "stt-rt-v5", language: baseLanguage },
-      llm: { provider: "groq", model: "openai/gpt-oss-20b", temperature: 0.6, max_tokens: 512 },
+      stt: { provider: "soniox", model: "stt-rt-v6", language: baseLanguage },
+      llm: { provider: "groq", model: "qwen/qwen3.8-27b", temperature: 0.6, max_tokens: 512 },
       tts: {
         provider: "cartesia",
         voice: "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3",

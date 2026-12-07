@@ -38,6 +38,17 @@ from typing import AsyncIterable, AsyncIterator, Optional
 _SENTENCE_BREAK_RE = re.compile(r"(?<!\d)[.!?।](?=\s|$)|\n+")
 # Clause boundary (comma/semicolon not inside a number like 1,450)
 _CLAUSE_BREAK_RE = re.compile(r"(?<!\d)[,;](?=\s)")
+# Anything a TTS engine can actually pronounce. Punctuation-only chunks make
+# Cartesia return zero audio frames and LiveKit raises "no audio frames were
+# pushed for text", which kills the turn silently.
+_SPEAKABLE_RE = re.compile(r"[0-9A-Za-z\u0C00-\u0C7F]")
+# Multilingual models occasionally leak Chinese/Japanese/Korean tokens into
+# Telugu output ("మీరు ఏ哪个"). Cartesia would try to pronounce them.
+_CJK_RE = re.compile(
+    r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]+"
+)
+# Do not cut right after a number/currency: "₹1.25 Cr", "3 years లో".
+_NUMBER_TAIL_RE = re.compile(r"(?:\d|₹|Rs\.?|రూ\.?)\s*$")
 
 
 class SpeechChunker:
@@ -46,7 +57,7 @@ class SpeechChunker:
     at safe sentence/clause boundaries without breaking numbers or expressions.
     """
 
-    def __init__(self, min_clause_chars: int = 45) -> None:
+    def __init__(self, min_clause_chars: int = 20) -> None:
         self._buffer: str = ""
         self._min_clause_chars = min_clause_chars
 
@@ -76,9 +87,34 @@ class SpeechChunker:
                     if chunk:
                         chunks.append(chunk)
                     continue
+                # No usable comma yet. Split at a word boundary around the
+                # threshold so Cartesia can start speaking after ~20 characters
+                # instead of waiting for the whole sentence. Never splits a
+                # number or currency token because it only cuts at whitespace.
+                split_idx = self._word_break_index()
+                if split_idx:
+                    chunk = self._buffer[:split_idx].strip()
+                    self._buffer = self._buffer[split_idx:].lstrip()
+                    if chunk:
+                        chunks.append(chunk)
+                    continue
             break
 
         return chunks
+
+    def _word_break_index(self) -> int:
+        """Last space inside the first ~28 chars, or 0 when there is none."""
+        window = self._buffer[: self._min_clause_chars + 8]
+        idx = window.rfind(" ")
+        if idx < max(10, self._min_clause_chars // 2):
+            return 0
+        before = self._buffer[:idx].rstrip()
+        if _NUMBER_TAIL_RE.search(before):
+            # Never cut right after a number or currency symbol: the unit may
+            # be the next token ("₹1.25" + "Cr", "3" + "years"). Wait for the
+            # word after it, then split there.
+            return 0
+        return idx + 1
 
     def flush(self) -> Optional[str]:
         """Flushes any remaining buffered text when the LLM stream completes."""
@@ -545,6 +581,9 @@ class OutputNormalizer:
             out,
         )
 
+        # Drop CJK characters that multilingual models occasionally leak.
+        out = _CJK_RE.sub("", out)
+
         # Telugu pronunciation fixes + natural prosody
         out = _PRONUNCIATION_RE.sub(self._replace_pronunciation, out)
         out = _DISCOURSE_RE.sub(r"\1\2,", out)
@@ -759,18 +798,24 @@ async def stream_normalize_for_tts(
     Async generator wrapping LiveKit's streamed LLM text for `Agent.tts_node`.
     Buffers tokens into safe chunks, normalizes each chunk for Telugu speech,
     and yields them incrementally without waiting for full LLM completion.
+
+    The first chunk is intentionally short (~20 characters): Cartesia can start
+    speaking after one short clause instead of waiting for a whole sentence,
+    which removes 300+ ms from time-to-first-audio on long replies.
     """
-    active_chunker = chunker or SpeechChunker()
+    active_chunker = chunker or SpeechChunker(
+        min_clause_chars=int(os.environ.get("TTS_CHUNK_MIN_CHARS", "20"))
+    )
     active_normalizer = normalizer or OutputNormalizer()
 
     async for token in text_stream:
         for chunk in active_chunker.feed(token):
             normalized = active_normalizer.normalize(chunk)
-            if normalized:
+            if normalized and _SPEAKABLE_RE.search(normalized):
                 yield normalized + " "
 
     tail = active_chunker.flush()
     if tail:
         normalized_tail = active_normalizer.normalize(tail)
-        if normalized_tail:
+        if normalized_tail and _SPEAKABLE_RE.search(normalized_tail):
             yield normalized_tail

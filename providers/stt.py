@@ -72,9 +72,13 @@ class SonioxSTT:
             api_key=api_key,
             base_url=base_url,
             params=soniox.stt.STTOptions(
-                model="stt-rt-v5",
+                model="stt-rt-v6",
                 language_hints=["te", "en"],  # Telugu primary, English secondary
-                max_endpoint_delay_ms=2000,   # Soniox server-side endpointing window (500-3000ms)
+                # Low-latency semantic endpointing. See config in agent.py /
+                # .env (SONIOX_ENDPOINT_*); this class is not used by the agent.
+                max_endpoint_delay_ms=800,
+                endpoint_sensitivity=0.6,
+                endpoint_latency_adjustment_level=3,
             ),
         )
 

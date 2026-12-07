@@ -123,7 +123,7 @@ export function AgentEditor({
     prompt: agent.system_prompt,
     variables: (agent.variables ?? []) as AgentVariable[],
     sttProvider: agent.stt?.provider ?? "soniox",
-    sttModel: agent.stt?.model ?? "stt-rt-v5",
+    sttModel: agent.stt?.model ?? "stt-rt-v6",
     sttLanguage: agent.stt?.language ?? "te",
     llmProvider: agent.llm?.provider ?? "groq",
     llmModel: agent.llm?.model ?? "openai/gpt-oss-20b",
@@ -707,7 +707,8 @@ Disclosure (spoken first): ${form.disclosure}`;
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="stt-rt-v5">stt-rt-v5 (Soniox)</SelectItem>
+                        <SelectItem value="stt-rt-v6">stt-rt-v6 (Soniox, fastest)</SelectItem>
+                        <SelectItem value="stt-rt-v5">stt-rt-v5 (legacy)</SelectItem>
                         <SelectItem value="whisper-large-v3">whisper-large-v3 (Groq)</SelectItem>
                       </SelectContent>
                     </Select>
@@ -733,6 +734,8 @@ Disclosure (spoken first): ${form.disclosure}`;
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
+                        <SelectItem value="qwen/qwen3.8-27b">qwen/qwen3.8-27b (Groq, fastest)</SelectItem>
+                        <SelectItem value="openai/gpt-oss-120b">openai/gpt-oss-120b (Groq, stronger)</SelectItem>
                         <SelectItem value="openai/gpt-oss-20b">openai/gpt-oss-20b (Groq)</SelectItem>
                         <SelectItem value="llama-3.3-70b-versatile">llama-3.3-70b-versatile (Groq)</SelectItem>
                       </SelectContent>
