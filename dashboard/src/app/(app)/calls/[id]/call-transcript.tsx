@@ -58,7 +58,7 @@ function highlight(text: string, query: string) {
 }
 
 const ROLE_META = {
-  agent: { label: "Priya · Agent", className: "bg-primary-soft text-primary-soft-foreground" },
+  agent: { label: "Agent", className: "bg-primary-soft text-primary-soft-foreground" },
   user: { label: "Customer", className: "bg-success-soft text-success-foreground" },
   system: { label: "System", className: "bg-surface-muted text-muted-foreground" },
   tool: { label: "Tool", className: "bg-warning-soft text-warning-foreground" },
@@ -101,26 +101,13 @@ export function CallTranscript({ call, turns }: { call: Call; turns: CallTurn[] 
     .filter((turn) => turn.role === "tool" && turn.start_ms != null)
     .map((turn) => ({ name: turn.tool_name, at: (turn.start_ms ?? 0) / 1000 }));
 
-  if (!call.recording_path) {
-    return (
-      <div className="rounded-lg border border-border bg-card">
-        <EmptyState
-          icon={Volume2}
-          title="No recording for this call"
-          description={
-            call.duration_seconds
-              ? "The recording is still processing or was not enabled for this call."
-              : "The call never connected, so there is nothing to play."
-          }
-        />
-      </div>
-    );
-  }
-
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card">
-      {/* Player */}
-      <div className="border-b border-border bg-surface-muted/30 px-4 pt-3 pb-2">
+      {/* Player — only when an audio recording exists. The transcript below is
+          always shown; it used to be hidden behind the recording check, so
+          every call without egress looked like it had no transcript. */}
+      {call.recording_path ? (
+        <div className="border-b border-border bg-surface-muted/30 px-4 pt-3 pb-2">
         <div className="flex items-center gap-3">
           <Button
             size="icon"
@@ -201,6 +188,12 @@ export function CallTranscript({ call, turns }: { call: Call; turns: CallTurn[] 
           />
         </div>
       </div>
+      ) : (
+        <div className="flex items-center gap-2 border-b border-border bg-surface-muted/30 px-4 py-2.5 text-[11.5px] text-muted-foreground">
+          <Volume2 className="size-3.5 shrink-0" />
+          No audio recording for this call — the transcript is below.
+        </div>
+      )}
 
       {/* Transcript toolbar */}
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">
@@ -251,7 +244,11 @@ export function CallTranscript({ call, turns }: { call: Call; turns: CallTurn[] 
             if (turn.role === "tool") {
               return <ToolCard key={turn.id} turn={turn} query={query} />;
             }
-            const meta = ROLE_META[turn.role] ?? ROLE_META.system;
+            const baseMeta = ROLE_META[turn.role] ?? ROLE_META.system;
+            const meta =
+              turn.role === "agent"
+                ? { ...baseMeta, label: call.agent?.name ?? "Agent" }
+                : baseMeta;
             const showTe = lang === "te" || lang === "both";
             const showEn = (lang === "en" || lang === "both") && turn.text_en;
             return (

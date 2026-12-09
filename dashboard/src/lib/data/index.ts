@@ -662,7 +662,17 @@ export async function listKbQueries(limit = 12): Promise<KbQuery[]> {
 }
 
 export async function listKbGaps() {
-  return DEMO_KB_GAPS;
+  if (!isSupabaseConfigured()) return DEMO_KB_GAPS;
+  const { org } = await getSessionContext();
+  const { createSupabaseServerClient } = await import("@/lib/supabase/server");
+  const sb = await createSupabaseServerClient();
+  const { data } = await sb
+    .from("kb_gaps")
+    .select("*")
+    .eq("org_id", org.id)
+    .order("created_at", { ascending: false })
+    .limit(20);
+  return data ?? [];
 }
 
 export async function getDocument(id: string) {  const { org } = await getSessionContext();
@@ -680,17 +690,19 @@ export async function getDocument(id: string) {  const { org } = await getSessio
 
   const { createSupabaseServerClient } = await import("@/lib/supabase/server");
   const sb = await createSupabaseServerClient();
-  const [{ data: document }, { data: chunks }] = await Promise.all([
+  const [{ data: document }, { data: chunks }, { data: gaps }, { data: queries }] = await Promise.all([
     sb.from("kb_documents").select("*").eq("org_id", org.id).eq("id", id).maybeSingle(),
     sb.from("kb_chunks").select("id,org_id,document_id,position,content,token_count,enabled,meta").eq("document_id", id).order("position"),
+    sb.from("kb_gaps").select("*").eq("org_id", org.id).order("created_at", { ascending: false }).limit(20),
+    sb.from("kb_queries").select("*").eq("org_id", org.id).order("created_at", { ascending: false }).limit(12),
   ]);
 
   if (!document) return null;
   return {
     document: document as KbDocument,
     chunks: (chunks ?? []) as KbChunk[],
-    gaps: DEMO_KB_GAPS,
-    queries: DEMO_KB_QUERIES,
+    gaps: gaps ?? [],
+    queries: (queries ?? []) as KbQuery[],
   };
 }
 
