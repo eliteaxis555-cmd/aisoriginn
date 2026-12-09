@@ -48,7 +48,7 @@ export async function finalizeStaleCallsAction() {
         end_reason: "stale_no_call_ended",
         ended_at: new Date().toISOString(),
         duration_seconds: seconds,
-        transcript_status: "unavailable",
+        transcript_status: "failed",
       })
       .eq("id", row.id)
       .eq("org_id", membership.org_id)

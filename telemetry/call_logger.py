@@ -231,8 +231,17 @@ class CallLogger:
 
         latency_summary = latency.session_summary()
 
-        # Aggregate live-streaming & preemptive metrics across turns
+        # Aggregate live-streaming & preemptive metrics across turns. Include
+        # metric buckets that have no ConversationSession turn (the spoken
+        # greeting is turn 1 but is not a caller turn), otherwise the greeting's
+        # TTS characters never reach the call record.
         all_sm = [t.get("streaming_metrics", {}) for t in turns_data]
+        turn_ids = {t.get("turn_id") for t in turns_data}
+        all_sm.extend(
+            metrics
+            for tid, metrics in self._turn_streaming_metrics.items()
+            if tid not in turn_ids and metrics
+        )
         llm_ttfts = [sm["llm_ttft_ms"] for sm in all_sm if sm.get("llm_ttft_ms") is not None]
         tts_ttfbs = [sm["tts_ttfb_ms"] for sm in all_sm if sm.get("tts_ttfb_ms") is not None]
         eou_delays = [sm["eou_delay_ms"] for sm in all_sm if sm.get("eou_delay_ms") is not None]
