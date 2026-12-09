@@ -248,11 +248,23 @@ export function CallReview({
             <span className="tabular font-semibold">{formatCurrency(call.cost_total, "INR", 2)}</span>
           </div>
           {call.usage.tokens ? (
+            <div className="space-y-0.5 text-[10.5px] text-muted-foreground">
+              <p>
+                {call.usage.tokens.toLocaleString("en-IN")} tokens (prompt{" "}
+                {(call.usage.prompt_tokens ?? 0).toLocaleString("en-IN")} · completion{" "}
+                {(call.usage.completion_tokens ?? 0).toLocaleString("en-IN")} · cached{" "}
+                {(call.usage.cached_tokens ?? 0).toLocaleString("en-IN")})
+              </p>
+              <p>
+                {call.usage.seconds ?? 0}s audio · {(call.usage.characters ?? 0).toLocaleString("en-IN")} TTS
+                characters · {call.usage.turns ?? 0} turns
+              </p>
+            </div>
+          ) : (
             <p className="text-[10.5px] text-muted-foreground">
-              {call.usage.tokens.toLocaleString("en-IN")} tokens · {call.usage.seconds}s audio ·{" "}
-              {call.usage.characters?.toLocaleString("en-IN")} characters
+              {call.usage.seconds ?? 0}s audio · usage details are not available for this call
             </p>
-          ) : null}
+          )}
         </CardContent>
       </Card>
 
@@ -265,6 +277,23 @@ export function CallReview({
         <CardContent className="divide-y divide-border">
           {[
             ["Avg response", call.avg_response_ms ? `${call.avg_response_ms} ms` : "—"],
+            [
+              "Latency p50 / p95",
+              call.usage.latency?.p50_ms
+                ? `${call.usage.latency.p50_ms} / ${call.usage.latency.p95_ms ?? "—"} ms`
+                : "—",
+            ],
+            [
+              "EOU / LLM / TTS",
+              call.usage.latency
+                ? `${call.usage.latency.avg_eou_ms ?? "—"} / ${call.usage.latency.avg_llm_ttft_ms ?? "—"} / ${
+                    call.usage.latency.avg_tts_ttfb_ms ?? "—"
+                  } ms`
+                : "—",
+            ],
+            ["LLM tokens", (call.usage.tokens ?? 0).toLocaleString("en-IN")],
+            ["TTS characters", (call.usage.characters ?? 0).toLocaleString("en-IN")],
+            ["Turns", call.usage.turns ?? "—"],
             ["Interruptions", call.interruption_count ?? "—"],
             ["Tool errors", call.tool_error_count],
             ["Disclosure played", call.disclosure_played ? "Yes" : "No"],
@@ -275,6 +304,16 @@ export function CallReview({
               <span className="text-[11.5px] font-medium">{value}</span>
             </div>
           ))}
+          {call.usage.issues?.length ? (
+            <div className="space-y-1 pt-2">
+              <p className="text-[10.5px] font-medium text-warning-foreground">Issues on this call</p>
+              <ul className="list-disc space-y-0.5 pl-4 text-[10.5px] text-muted-foreground">
+                {call.usage.issues.map((issue) => (
+                  <li key={issue}>{issue}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
           {call.tool_error_count > 0 ? (
             <div className="flex items-start gap-1.5 pt-2 text-[10.5px] text-warning-foreground">
               <Wrench className="mt-0.5 size-3 shrink-0" />

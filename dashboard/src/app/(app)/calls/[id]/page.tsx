@@ -5,7 +5,7 @@ import { Download, Flag, MessageSquarePlus, PhoneIncoming, PhoneOutgoing } from 
 
 import { getCall, getSessionContext } from "@/lib/data";
 import { CALL_OUTCOME, CALL_STATUS, SENTIMENT } from "@/lib/constants";
-import { formatCurrency, formatDateTime, formatDuration } from "@/lib/format";
+import { formatDateTime, formatDuration } from "@/lib/format";
 import { PageHeader } from "@/components/app/page-header";
 import { StatusBadge } from "@/components/app/status-badge";
 import { Button } from "@/components/ui/button";
@@ -33,16 +33,10 @@ export default async function CallDetailPage({ params }: { params: Promise<{ id:
       sub: call.lead?.phone,
     },
     {
-      label: "Campaign",
-      value: call.campaign?.name ?? "Inbound",
-      href: call.campaign_id ? `/campaigns/${call.campaign_id}` : undefined,
-      sub: call.direction === "inbound" ? "Inbound call" : "Outbound call",
-    },
-    {
       label: "Agent",
       value: call.agent?.name ?? "—",
       href: `/agents/${call.agent_id}`,
-      sub: call.agent_version_id ? "Pinned version" : "Latest published",
+      sub: call.campaign?.name ?? (call.direction === "inbound" ? "Inbound call" : "Outbound call"),
     },
     {
       label: "Outcome",
@@ -52,12 +46,17 @@ export default async function CallDetailPage({ params }: { params: Promise<{ id:
     {
       label: "Duration",
       value: formatDuration(call.duration_seconds),
-      sub: call.avg_response_ms ? `${call.avg_response_ms} ms avg response` : undefined,
+      sub: `${call.usage.turns ?? 0} turns`,
     },
     {
-      label: "Cost",
-      value: formatCurrency(call.cost_total, "INR", 2),
-      sub: call.usage.tokens ? `${call.usage.tokens.toLocaleString("en-IN")} tokens` : undefined,
+      label: "Latency",
+      value: call.avg_response_ms ? `${call.avg_response_ms} ms` : "—",
+      sub: call.usage.latency?.p95_ms ? `p50 ${call.usage.latency.p50_ms ?? "—"} · p95 ${call.usage.latency.p95_ms} ms` : "average response",
+    },
+    {
+      label: "Tokens",
+      value: (call.usage.tokens ?? 0).toLocaleString("en-IN"),
+      sub: `${(call.usage.characters ?? 0).toLocaleString("en-IN")} TTS characters`,
     },
   ] as const;
 

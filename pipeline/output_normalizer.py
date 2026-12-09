@@ -30,6 +30,10 @@ import os
 import re
 from typing import AsyncIterable, AsyncIterator, Optional
 
+import structlog
+
+log = structlog.get_logger(__name__)
+
 # ------------------------------------------------------------------------------
 # Speech chunking
 # ------------------------------------------------------------------------------
@@ -808,14 +812,39 @@ async def stream_normalize_for_tts(
     )
     active_normalizer = normalizer or OutputNormalizer()
 
-    async for token in text_stream:
-        for chunk in active_chunker.feed(token):
-            normalized = active_normalizer.normalize(chunk)
-            if normalized and _SPEAKABLE_RE.search(normalized):
-                yield normalized + " "
+    in_chars = 0
+    out_chars = 0
+    chunks = 0
+    changed = 0
+    try:
+        async for token in text_stream:
+            in_chars += len(token)
+            for chunk in active_chunker.feed(token):
+                normalized = active_normalizer.normalize(chunk)
+                if normalized and _SPEAKABLE_RE.search(normalized):
+                    chunks += 1
+                    out_chars += len(normalized)
+                    if normalized != chunk:
+                        changed += 1
+                    yield normalized + " "
 
-    tail = active_chunker.flush()
-    if tail:
-        normalized_tail = active_normalizer.normalize(tail)
-        if normalized_tail and _SPEAKABLE_RE.search(normalized_tail):
-            yield normalized_tail
+        tail = active_chunker.flush()
+        if tail:
+            in_chars += len(tail)
+            normalized_tail = active_normalizer.normalize(tail)
+            if normalized_tail and _SPEAKABLE_RE.search(normalized_tail):
+                chunks += 1
+                out_chars += len(normalized_tail)
+                if normalized_tail != tail:
+                    changed += 1
+                yield normalized_tail
+    finally:
+        # Visible proof that the Telugu output normalizer ran for this reply.
+        if in_chars:
+            log.info(
+                "tts.normalized",
+                in_chars=in_chars,
+                out_chars=out_chars,
+                chunks=chunks,
+                changed_chunks=changed,
+            )

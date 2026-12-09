@@ -1259,11 +1259,14 @@ async def entrypoint(ctx: JobContext) -> None:
         str(platform_agent_cfg.get("first_message") or GREETING_TEXT), platform_variables
     )
     first_message = re.sub(r"\s{2,}", " ", first_message).strip() or GREETING_TEXT
+    configured_first_message = bool(str(platform_agent_cfg.get("first_message") or "").strip())
     log.info(
         "agent.template_rendered",
         variables=sorted(key for key, value in platform_variables.items() if value not in (None, "")),
         prompt_chars=len(system_prompt),
         first_message_chars=len(first_message),
+        first_message_preview=first_message[:60],
+        first_message_source="dashboard" if configured_first_message else "default",
     )
 
     validate_environment(platform_providers, platform_agent_cfg)
@@ -1364,7 +1367,7 @@ async def entrypoint(ctx: JobContext) -> None:
     # back to CARTESIA_VOICE_ID from the environment.
     voice = str(tts_cfg.get("voice") or "").strip()
     if not (len(voice) == 36 and voice.count("-") == 4):
-        voice = os.environ.get("CARTESIA_VOICE_ID", "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3")
+        voice = os.environ.get("CARTESIA_VOICE_ID", "db704b21-d067-4cfd-8725-0816d5b29f39")
     tts_speed = tts_cfg.get("speed")
     tts_emotion = (
         str(tts_cfg.get("emotion") or "").strip()
@@ -1936,7 +1939,12 @@ async def entrypoint(ctx: JobContext) -> None:
     # 7. Greet the user in Telugu using the dashboard's first message (TTS).
     # The pre-recorded WAV greeting is intentionally disabled.
     greeting_text = first_message or GREETING_TEXT
-    log.info("agent.greeting_start", mode="tts")
+    log.info(
+        "agent.greeting_start",
+        mode="tts",
+        chars=len(greeting_text),
+        preview=greeting_text[:60],
+    )
     greeting_handle = session_voice.say(greeting_text)
     # SpeechHandle.wait_for_playout() provides a clean coroutine for asyncio.create_task
     if hasattr(greeting_handle, "wait_for_playout"):

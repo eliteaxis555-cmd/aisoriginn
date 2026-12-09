@@ -33,6 +33,13 @@ export function CallsView({
   agents: Agent[];
 }) {
   const router = useRouter();
+  const hasLiveCall = calls.some((call) => call.status === "in_progress");
+  // Calls are written by the agent's events. Refresh automatically so the list
+  // stays current without a manual reload; poll faster while a call is live.
+  React.useEffect(() => {
+    const timer = setInterval(() => router.refresh(), hasLiveCall ? 8000 : 30000);
+    return () => clearInterval(timer);
+  }, [hasLiveCall, router]);
   const [query, setQuery] = React.useState("");
   const [status, setStatus] = React.useState("all");
   const [outcome, setOutcome] = React.useState("all");

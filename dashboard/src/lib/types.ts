@@ -396,7 +396,27 @@ export interface Call {
   flagged: boolean;
   cost_total: number;
   cost_breakdown: { telephony?: number; stt?: number; llm?: number; tts?: number };
-  usage: { seconds?: number; tokens?: number; characters?: number };
+  usage: {
+    seconds?: number;
+    tokens?: number;
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    cached_tokens?: number;
+    reasoning_tokens?: number;
+    characters?: number;
+    turns?: number;
+    latency?: {
+      avg_ms?: number;
+      p50_ms?: number;
+      p95_ms?: number;
+      min_ms?: number;
+      max_ms?: number;
+      avg_llm_ttft_ms?: number;
+      avg_tts_ttfb_ms?: number;
+      avg_eou_ms?: number;
+    };
+    issues?: string[];
+  };
   disclosure_played: boolean | null;
   created_at: string;
   lead?: Pick<Lead, "id" | "name" | "phone" | "status" | "intent_score">;

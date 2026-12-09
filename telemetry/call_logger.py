@@ -149,11 +149,17 @@ class CallLogger:
         duration_sec = max(0.0, round((self.end_ms - self.start_ms) / 1000.0, 2))
         qualification_code, qualification_desc = self._determine_qualification(session)
 
-        # Merge assistant responses from AgentSession history if available
+        # Merge assistant responses from AgentSession history if available.
+        # ChatContext.messages is a method (not a property) in the LiveKit SDK,
+        # so iterating it directly raised "'method' object is not iterable" and
+        # silently dropped every assistant line from the saved report.
         history_replies: list[str] = []
-        if agent_history and hasattr(agent_history, "messages"):
+        if agent_history:
             try:
-                for msg in agent_history.messages:
+                messages = getattr(agent_history, "messages", None)
+                if callable(messages):
+                    messages = messages()
+                for msg in messages or []:
                     if getattr(msg, "role", None) == "assistant":
                         txt = getattr(msg, "text_content", None) or ""
                         if txt.strip():
@@ -234,10 +240,15 @@ class CallLogger:
         preemptive_cancels = sum(int(sm.get("preemptive_cancelled_count", 0)) for sm in all_sm)
         total_prompt_toks = sum(int(sm.get("llm_prompt_tokens", 0)) for sm in all_sm)
         total_cached_toks = sum(int(sm.get("llm_cached_tokens", 0)) for sm in all_sm)
+        total_completion_toks = sum(int(sm.get("llm_completion_tokens", 0)) for sm in all_sm)
+        total_reasoning_toks = sum(int(sm.get("llm_reasoning_tokens", 0)) for sm in all_sm)
+        total_tts_chars = sum(int(sm.get("tts_characters", 0)) for sm in all_sm)
+        interruptions = sum(1 for t in turns_data if t.get("interrupted"))
         streaming_summary = {
             "preemptive_hits": preemptive_hits,
             "total_turns": len(turns_data),
             "preemptive_cancelled_attempts": preemptive_cancels,
+            "interruptions": interruptions,
             "avg_llm_ttft_ms": round(sum(llm_ttfts) / len(llm_ttfts), 1) if llm_ttfts else None,
             "p50_llm_ttft_ms": percentile(llm_ttfts, 50),
             "p95_llm_ttft_ms": percentile(llm_ttfts, 95),
@@ -248,7 +259,11 @@ class CallLogger:
             "p50_eou_delay_ms": percentile(eou_delays, 50),
             "p95_eou_delay_ms": percentile(eou_delays, 95),
             "total_prompt_tokens": total_prompt_toks,
+            "total_completion_tokens": total_completion_toks,
             "total_cached_tokens": total_cached_toks,
+            "total_reasoning_tokens": total_reasoning_toks,
+            "total_tokens": total_prompt_toks + total_completion_toks,
+            "total_tts_characters": total_tts_chars,
         }
 
         call_data: dict[str, Any] = {
@@ -264,6 +279,16 @@ class CallLogger:
             "corrections": corrections_data,
             "latency_summary": latency_summary,
             "streaming_summary": streaming_summary,
+            "usage": {
+                "seconds": duration_sec,
+                "turns": len(turns_data),
+                "tokens": streaming_summary["total_tokens"],
+                "prompt_tokens": streaming_summary["total_prompt_tokens"],
+                "completion_tokens": streaming_summary["total_completion_tokens"],
+                "cached_tokens": streaming_summary["total_cached_tokens"],
+                "reasoning_tokens": streaming_summary["total_reasoning_tokens"],
+                "characters": streaming_summary["total_tts_characters"],
+            },
             "turns": turns_data,
         }
         return call_data
@@ -311,6 +336,11 @@ class CallLogger:
                 f"  • Groq TTFT (Avg/P50/95): {ss.get('avg_llm_ttft_ms', 'N/A')} / {ss.get('p50_llm_ttft_ms', 'N/A')} / {ss.get('p95_llm_ttft_ms', 'N/A')} ms",
                 f"  • Cartesia TTFB (Avg/P50/95): {ss.get('avg_tts_ttfb_ms', 'N/A')} / {ss.get('p50_tts_ttfb_ms', 'N/A')} / {ss.get('p95_tts_ttfb_ms', 'N/A')} ms",
                 f"  • Prompt Cache Tokens  : {ss.get('total_cached_tokens', 0)} / {ss.get('total_prompt_tokens', 0)} cached",
+                f"  • LLM Tokens           : {ss.get('total_tokens', 0)} total "
+                f"(prompt {ss.get('total_prompt_tokens', 0)}, completion {ss.get('total_completion_tokens', 0)}, "
+                f"cached {ss.get('total_cached_tokens', 0)}, reasoning {ss.get('total_reasoning_tokens', 0)})",
+                f"  • TTS Characters       : {ss.get('total_tts_characters', 0)}",
+                f"  • Interruptions        : {ss.get('interruptions', 0)}",
             ])
 
         if call_data.get("corrections"):
@@ -324,8 +354,7 @@ class CallLogger:
 
         lines.append("-" * 78)
         lines.append("CONVERSATION DIALOGUE:")
-        lines.append("  [Assistant - Greeting]:")
-        lines.append("    నమస్కారం అండి! నేను మీ రియల్ ఎస్టేట్ అసిస్టెంట్ ని. మీకు ఎలాంటి ప్రాపర్టీ కావాలి?")
+        lines.append("  [Assistant - Greeting]: (spoken from the dashboard first message)")
         lines.append("")
 
         for t in call_data.get("turns", []):

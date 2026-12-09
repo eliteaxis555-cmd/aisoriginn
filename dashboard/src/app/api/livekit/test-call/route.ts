@@ -1,4 +1,5 @@
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { createBrowserTestRoom, livekitConfigured } from "@/lib/livekit";
 
 export const dynamic = "force-dynamic";
@@ -41,11 +42,47 @@ export async function POST(request: Request) {
   if (!agent) return Response.json({ error: "agent_not_found" }, { status: 404 });
 
   try {
+    const roomName = `vaani-test-${Date.now().toString(36)}`;
+
+    // Create the call row BEFORE the room. The agent then receives `call_id`
+    // in the room metadata, so call.started/call.ended always update this exact
+    // row. Without it the dashboard only saw calls when both events happened to
+    // arrive, and interrupted calls stayed "in_progress" forever.
+    let callId: string | null = null;
+    try {
+      const admin = createSupabaseAdminClient();
+      const { data: call } = await admin
+        .from("calls")
+        .insert({
+          org_id: membership.org_id,
+          agent_id: agent.id,
+          lead_id: body.leadId ?? null,
+          direction: "outbound",
+          from_number: "+910000000000",
+          to_number: "+910000000001",
+          is_test: true,
+          status: "in_progress",
+          livekit_room: roomName,
+          queued_at: new Date().toISOString(),
+          ringing_at: new Date().toISOString(),
+          answered_at: new Date().toISOString(),
+          transcript_status: "processing",
+          recording_status: "none",
+        })
+        .select("id")
+        .single();
+      callId = (call?.id as string | undefined) ?? null;
+    } catch {
+      // A dashboard hiccup must never block the test call itself.
+    }
+
     const room = await createBrowserTestRoom({
       identity: `dashboard-${user.id.slice(0, 8)}`,
       displayName: user.email?.split("@")[0] ?? "Dashboard",
+      roomName,
       metadata: {
         agent_id: agent.id,
+        call_id: callId,
         lead_id: body.leadId ?? null,
         is_test: true,
         source: "dashboard_test_call",
@@ -53,6 +90,7 @@ export async function POST(request: Request) {
     });
     return Response.json({
       ...room,
+      callId,
       agent: agent.name,
       meetUrl: `https://meet.livekit.io/custom?liveKitUrl=${encodeURIComponent(room.url)}&token=${encodeURIComponent(room.token)}`,
     });

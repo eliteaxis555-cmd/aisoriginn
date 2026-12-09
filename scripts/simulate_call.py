@@ -73,7 +73,7 @@ def load_wav_pcm(path: str) -> bytes:
 async def synthesize(text: str) -> bytes:
     """Return raw 48 kHz s16le mono PCM for one Telugu sentence."""
     key = os.environ["CARTESIA_API_KEY"]
-    voice = os.environ.get("CARTESIA_VOICE_ID", "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3")
+    voice = os.environ.get("CARTESIA_VOICE_ID", "db704b21-d067-4cfd-8725-0816d5b29f39")
     payload = {
         "model_id": os.environ.get("CARTESIA_MODEL", "sonic-3.5"),
         "transcript": text,

@@ -58,6 +58,7 @@ export const SETTINGS_TABS = [
   { href: "/settings/numbers", label: "Phone numbers" },
   { href: "/settings/integrations", label: "Integrations" },
   { href: "/settings/providers", label: "Provider keys" },
+  { href: "/settings/health", label: "System health" },
   { href: "/settings/api", label: "API & webhooks" },
   { href: "/settings/audit", label: "Audit log" },
   { href: "/settings/billing", label: "Usage & billing" },

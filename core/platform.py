@@ -130,9 +130,9 @@ class PlatformClient:
         cache_key = requested or self.agent_id
         # Reuse a very recent config so the greeting starts immediately on a
         # retry. A cold dashboard fetch costs 2-5s, which made callers hang up
-        # before the agent said a word. Keep the TTL short so dashboard edits
-        # still apply within half a minute.
-        ttl_s = float(os.environ.get("AGENT_CONFIG_CACHE_TTL_S", "30"))
+        # before the agent said a word. Keep the TTL tiny: an agent edit must
+        # apply to the very next call, not "eventually".
+        ttl_s = float(os.environ.get("AGENT_CONFIG_CACHE_TTL_S", "3"))
         cached = self._CONFIG_CACHE.get(cache_key)
         cached_at = self._CONFIG_CACHE_TS.get(cache_key, 0.0)
         if cached is not None and (time.monotonic() - cached_at) < ttl_s:
@@ -149,6 +149,26 @@ class PlatformClient:
                 payload = response.json()
                 self._CONFIG_CACHE[cache_key] = payload
                 self._CONFIG_CACHE_TS[cache_key] = time.monotonic()
+                agent = (payload or {}).get("agent") or {}
+                tts = agent.get("tts") or {}
+                llm = agent.get("llm") or {}
+                # Proof in the log that the dashboard values were actually
+                # loaded for this call. The dashboard's health page shows the
+                # same fingerprint, so a mismatch is easy to spot.
+                log.info(
+                    "platform.config_loaded",
+                    agent_id=agent.get("id") or cache_key,
+                    agent_name=agent.get("name"),
+                    version=agent.get("version"),
+                    first_message_chars=len(str(agent.get("first_message") or "")),
+                    first_message_preview=str(agent.get("first_message") or "")[:40],
+                    voice=tts.get("voice"),
+                    model=llm.get("model"),
+                    temperature=llm.get("temperature"),
+                    qualification_fields=len(
+                        ((agent.get("behavior") or {}).get("qualification_fields") or [])
+                    ),
+                )
                 return payload
             except Exception as exc:
                 if attempt == 2:
@@ -192,13 +212,33 @@ class PlatformClient:
         if not self.enabled:
             return None
         body = {"event": event, "idempotency_key": idempotency_key, **payload}
-        try:
-            response = await self._client.post("/api/agent/v1/events", json=body)
-            response.raise_for_status()
-            return response.json()
-        except Exception as exc:
-            log.warning("platform.event_failed", event_name=event, error=str(exc))
-            return None
+        # A single dropped POST used to lose the whole call record: the row
+        # stayed "in_progress" and the dashboard never showed the transcript.
+        # Retry a couple of times (the endpoint is idempotent by key) and keep
+        # the exception type in the log so an empty message is still readable.
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, 4):
+            try:
+                response = await self._client.post("/api/agent/v1/events", json=body)
+                response.raise_for_status()
+                return response.json()
+            except Exception as exc:  # noqa: BLE001 - reported below
+                last_exc = exc
+                log.warning(
+                    "platform.event_attempt_failed",
+                    event_name=event,
+                    attempt=attempt,
+                    error=repr(exc),
+                )
+                if attempt < 3:
+                    await asyncio.sleep(0.4 * attempt)
+        log.warning(
+            "platform.event_failed",
+            event_name=event,
+            error=repr(last_exc) if last_exc else "",
+            event_id=idempotency_key,
+        )
+        return None
 
     async def call_started(
         self,
@@ -333,6 +373,70 @@ def build_call_ended_payload(
         summary_parts.append(f"Timeline: {facts['timeline']}.")
 
     streaming = call_data.get("streaming_summary") or {}
+    latency = call_data.get("latency_summary") or {}
+
+    def _num(value: Any) -> Optional[float]:
+        try:
+            if value is None or value == "":
+                return None
+            number = float(value)
+            return number if number == number else None  # drop NaN
+        except (TypeError, ValueError):
+            return None
+
+    usage = {
+        "seconds": round(duration),
+        "turns": len(turns_raw),
+        "tokens": int(_num(streaming.get("total_tokens")) or 0),
+        "prompt_tokens": int(_num(streaming.get("total_prompt_tokens")) or 0),
+        "completion_tokens": int(_num(streaming.get("total_completion_tokens")) or 0),
+        "cached_tokens": int(_num(streaming.get("total_cached_tokens")) or 0),
+        "reasoning_tokens": int(_num(streaming.get("total_reasoning_tokens")) or 0),
+        "characters": int(_num(streaming.get("total_tts_characters")) or 0),
+    }
+    usage = {key: value for key, value in usage.items() if value is not None}
+
+    latency_payload = {
+        "avg_ms": _num(latency.get("avg_e2e_ms")),
+        "p50_ms": _num(latency.get("p50_e2e_ms")),
+        "p95_ms": _num(latency.get("p95_e2e_ms")),
+        "min_ms": _num(latency.get("min_e2e_ms")),
+        "max_ms": _num(latency.get("max_e2e_ms")),
+        "avg_llm_ttft_ms": _num(streaming.get("avg_llm_ttft_ms")),
+        "avg_tts_ttfb_ms": _num(streaming.get("avg_tts_ttfb_ms")),
+        "avg_eou_ms": _num(streaming.get("avg_eou_delay_ms")),
+    }
+    latency_payload = {key: value for key, value in latency_payload.items() if value is not None}
+
+    # Everything that went wrong on the call, in plain language. The dashboard
+    # renders this list instead of making the operator read the raw logs.
+    issues: list[str] = []
+    tool_errors = [
+        str(turn.get("tool_error"))
+        for turn in turns_raw
+        if turn.get("tool_error")
+    ]
+    if tool_errors:
+        issues.append(f"{len(tool_errors)} tool error(s)")
+    empty_replies = sum(
+        1
+        for turn in turns_raw
+        if turn.get("caller_raw_transcript")
+        and not (turn.get("agent_response") or "").strip()
+    )
+    if empty_replies:
+        issues.append(f"{empty_replies} turn(s) with no agent reply")
+    if streaming.get("preemptive_cancelled_attempts"):
+        issues.append(
+            f"{streaming['preemptive_cancelled_attempts']} preemptive attempt(s) cancelled"
+        )
+    if status and status.upper() not in ("COMPLETED", "NORMAL"):
+        issues.append(f"ended with status {status.lower()}")
+
+    interruptions = streaming.get("interruptions")
+    if interruptions is None:
+        interruptions = sum(1 for turn in turns_raw if turn.get("interrupted"))
+
     return {
         "call_id": ctx.call_id,
         "lead_id": ctx.lead_id,
@@ -346,9 +450,11 @@ def build_call_ended_payload(
         "turns": turns,
         "consent": bool(consent) if consent is not None else None,
         "do_not_call": opted_out,
-        "avg_response_ms": streaming.get("avg_e2e_ms"),
-        "interruption_count": streaming.get("interruptions"),
+        "avg_response_ms": _num(latency.get("avg_e2e_ms")) or _num(streaming.get("avg_e2e_ms")),
+        "interruption_count": interruptions,
         "end_reason": status.lower(),
         "disclosure_played": True,
-        "usage": {"seconds": round(duration)},
+        "usage": usage,
+        "latency": latency_payload,
+        "issues": issues,
     }

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft } from "lucide-react";
+import { Activity, ArrowLeft } from "lucide-react";
 
 import { getAgent, getSessionContext, listPhoneNumbers } from "@/lib/data";
 import { AGENT_STATUS } from "@/lib/constants";
@@ -42,11 +42,18 @@ export default async function AgentDetailPage({ params }: { params: Promise<{ id
           </>
         }
         actions={
-          <Button variant="ghost" size="sm" asChild>
-            <Link href="/agents">
-              <ArrowLeft /> All agents
-            </Link>
-          </Button>
+          <>
+            <Button variant="ghost" size="sm" asChild>
+              <Link href="/settings/health">
+                <Activity /> Config health
+              </Link>
+            </Button>
+            <Button variant="ghost" size="sm" asChild>
+              <Link href="/agents">
+                <ArrowLeft /> All agents
+              </Link>
+            </Button>
+          </>
         }
       />
       <AgentEditor

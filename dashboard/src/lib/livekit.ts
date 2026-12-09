@@ -33,15 +33,17 @@ export async function createBrowserTestRoom({
   identity,
   displayName,
   metadata,
+  roomName: requestedRoomName,
 }: {
   identity: string;
   displayName: string;
   metadata: Record<string, unknown>;
+  roomName?: string;
 }): Promise<TestRoom> {
   const { url, apiKey, secret, host } = livekitEnv();
   const service = new RoomServiceClient(host, apiKey, secret);
 
-  const roomName = `vaani-test-${Date.now().toString(36)}`;
+  const roomName = requestedRoomName || `vaani-test-${Date.now().toString(36)}`;
 
   await service.createRoom({
     name: roomName,

@@ -27,6 +27,15 @@ const ROLE_MAP: Record<string, "agent" | "user" | "tool" | "system"> = {
   system: "system",
 };
 
+// PostgREST rejects a non-UUID value on a uuid column with a 400, which would
+// lose the event. Only use ids that can actually be a row id.
+function asUuid(value: unknown): string | null {
+  const text = typeof value === "string" ? value.trim() : "";
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text)
+    ? text
+    : null;
+}
+
 function qualificationPatch(extracted: Record<string, unknown> | undefined) {
   if (!extracted) return {};
   const patch: Record<string, unknown> = {};
@@ -151,8 +160,8 @@ async function resolveEventAgentId(
 async function startCall(orgId: string, agentId: string, body: Record<string, unknown>) {
   const admin = createSupabaseAdminClient();
   const room = body.room ? String(body.room) : null;
-  const callId = body.call_id ? String(body.call_id) : null;
-  const leadId = body.lead_id ? String(body.lead_id) : null;
+  const callId = asUuid(body.call_id);
+  const leadId = asUuid(body.lead_id);
 
   let query = admin.from("calls").select("id").eq("org_id", orgId);
   query = callId ? query.eq("id", callId) : query.eq("livekit_room", room ?? "");
@@ -182,15 +191,30 @@ async function startCall(orgId: string, agentId: string, body: Record<string, un
     return existing.id as string;
   }
 
-  const { data, error } = await admin.from("calls").insert(patch).select("id").single();
-  if (error) throw new Error(error.message);
+  // Honour the agent's call_id as the row id. Without this the dashboard
+  // invented a different id, so the matching call.ended could not find the row
+  // and tried to insert a second one with the same room (unique violation).
+  const insertRow = callId ? { ...patch, id: callId } : patch;
+  const { data, error } = await admin.from("calls").insert(insertRow).select("id").single();
+  if (error) {
+    // A concurrent event may have created the row first. Reuse it instead of
+    // failing the whole event.
+    let retry = admin.from("calls").select("id").eq("org_id", orgId);
+    retry = callId ? retry.eq("id", callId) : retry.eq("livekit_room", room ?? "");
+    const { data: concurrent } = await retry.limit(1).maybeSingle();
+    if (concurrent) {
+      await admin.from("calls").update(patch).eq("id", concurrent.id);
+      return concurrent.id as string;
+    }
+    throw new Error(error.message);
+  }
   return data.id as string;
 }
 
 async function endCall(orgId: string, agentId: string, body: Record<string, unknown>) {
   const admin = createSupabaseAdminClient();
   const room = body.room ? String(body.room) : null;
-  const callId = body.call_id ? String(body.call_id) : null;
+  const callId = asUuid(body.call_id);
 
   let query = admin.from("calls").select("*").eq("org_id", orgId);
   query = callId ? query.eq("id", callId) : query.eq("livekit_room", room ?? "");
@@ -221,7 +245,11 @@ async function endCall(orgId: string, agentId: string, body: Record<string, unkn
       recording_path: body.recording_path ? String(body.recording_path) : null,
       cost_total: Number(body.cost_total ?? 0) || 0,
       cost_breakdown: (body.cost_breakdown as Record<string, unknown>) ?? {},
-      usage: (body.usage as Record<string, unknown>) ?? {},
+      usage: {
+        ...((body.usage as Record<string, unknown> | undefined) ?? {}),
+        latency: (body.latency as Record<string, unknown> | undefined) ?? {},
+        issues: Array.isArray(body.issues) ? (body.issues as string[]) : [],
+      },
       tool_error_count: Number(body.tool_error_count ?? 0) || 0,
       interruption_count: Number(body.interruption_count ?? 0) || 0,
       avg_response_ms: Number(body.avg_response_ms ?? 0) || null,

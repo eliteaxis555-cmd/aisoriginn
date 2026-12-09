@@ -243,7 +243,7 @@ export async function createAgentAction(input: {
       llm: { provider: "groq", model: "qwen/qwen3.8-27b", temperature: 0.6, max_tokens: 512 },
       tts: {
         provider: "cartesia",
-        voice: "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3",
+        voice: "db704b21-d067-4cfd-8725-0816d5b29f39",
         speed: 1,
         emotion: "",
       },
