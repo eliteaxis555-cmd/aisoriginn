@@ -136,6 +136,103 @@ the reason the config failed. The agent log should contain
 `platform.config_missing_using_defaults`, the greeting will be the built-in
 default and the dashboard never received the call details.
 
+## Debugging a Google Cloud deployment
+
+Set these once so the commands below are copy-paste:
+
+```bash
+PROJECT=your-project-id
+REGION=asia-south1
+DASHBOARD=vaani-dashboard
+AGENT=vaani-agent
+```
+
+**1. Is the dashboard healthy and public?**
+
+```bash
+DASH_URL=$(gcloud run services describe $DASHBOARD --region=$REGION --format='value(status.url)')
+curl -i "$DASH_URL/api/health"
+```
+
+`200 {"ok":true,"db":true,...}` is good. `503` means the dashboard cannot reach
+Supabase. `403` means Cloud Run IAM is blocking you (see step 2).
+
+**2. Can the agent reach the dashboard?**
+
+Cloud Run requires authentication by default. The agent only sends its own
+secret, so you must allow unauthenticated invocations on the dashboard (the app
+has its own login):
+
+```bash
+gcloud run services add-iam-policy-binding $DASHBOARD \
+  --region=$REGION \
+  --member=allUsers \
+  --role=roles/run.invoker
+```
+
+Then test the exact endpoint the agent uses:
+
+```bash
+curl -i "$DASH_URL/api/agent/v1/config?agent_id=$PLATFORM_AGENT_ID" \
+  -H "Authorization: Bearer $PLATFORM_AGENT_SECRET"
+```
+
+- `200` + JSON → the agent will load the dashboard greeting.
+- `401` → wrong `PLATFORM_AGENT_SECRET` (must match `agent_credentials`).
+- `404` → the dashboard uses a different Supabase project / agent id.
+- `403` → IAM is still blocking; repeat step 2.
+
+**3. Run the diagnostic on the agent host**
+
+On a GCE VM (or `docker exec` / `gcloud compute ssh`):
+
+```bash
+python scripts/check_platform.py --send-test-event
+```
+
+It prints the loaded agent, first message, voice, model, keys, and the result of
+a test `call.started`/`call.ended`. A `403`/`401`/connection error here is the
+same error the real call hits.
+
+**4. Read the agent logs**
+
+```bash
+gcloud logging read \
+  'resource.type="cloud_run_revision" AND resource.labels.service_name="'$AGENT'"' \
+  --limit=100 --format='value(textPayload)'
+```
+
+Look for:
+
+| Log line | Meaning |
+|---|---|
+| `platform.config_loaded ... first_message_source=dashboard` | Correct config |
+| `platform.config_missing_using_defaults` | Config failed → built-in greeting |
+| `platform.event_attempt_failed` / `platform.event_failed` | Call record could not be saved |
+| `403` / `401` near the platform URL | Cloud Run IAM / wrong secret |
+
+**5. Keep the agent alive**
+
+The agent is a WebSocket worker. On Cloud Run it must not be request-driven:
+
+```bash
+gcloud run services update $AGENT \
+  --region=$REGION \
+  --min-instances=1 \
+  --no-cpu-throttling \
+  --timeout=3600
+```
+
+A request-driven instance can be frozen between requests and drop the LiveKit
+connection. A GCE VM or GKE deployment is simpler and recommended.
+
+**6. Dashboard version**
+
+`/api/health` returns the Cloud Run revision, so you can confirm the latest
+build is live. If `call.ended` still leaves rows "live", redeploy the dashboard
+from the latest commit — the integer `avg_response_ms` bug was fixed in
+`762d6ee`.
+
 ## Important: campaigns are a separate process
 
 The voice agent only handles calls. Campaigns are executed by the campaign

@@ -12,6 +12,14 @@ export async function middleware(request: NextRequest) {
   const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !key) return NextResponse.next();
 
+  const path = request.nextUrl.pathname;
+  // Machine endpoints: the agent uses its own secret and the health probe is
+  // intentionally public (no tenant data). They must not pay for a session
+  // lookup or be redirected to /login.
+  if (path.startsWith("/api/agent") || path === "/api/health") {
+    return NextResponse.next();
+  }
+
   let response = NextResponse.next({ request });
 
   const supabase = createServerClient(url, key, {
@@ -30,9 +38,6 @@ export async function middleware(request: NextRequest) {
   const {
     data: { user },
   } = await supabase.auth.getUser();
-
-  const path = request.nextUrl.pathname;
-  if (path.startsWith("/api/agent")) return NextResponse.next();
 
   const isAuthRoute = ["/login", "/reset", "/mfa", "/orgs", "/invite"].some((prefix) =>
     path.startsWith(prefix),
