@@ -189,6 +189,81 @@ def digits_to_telugu(digits: str) -> str:
     return " ".join(_TELUGU_ONES[int(ch)] for ch in digits if ch.isdigit())
 
 
+# ------------------------------------------------------------------------------
+# English number words (for BHK / lakhs / crore, which Indian callers say in
+# English even inside a Telugu sentence: "two BHK", "fifty lakhs").
+# ------------------------------------------------------------------------------
+
+_ENGLISH_ONES = {
+    0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five",
+    6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten",
+    11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen", 15: "fifteen",
+    16: "sixteen", 17: "seventeen", 18: "eighteen", 19: "nineteen",
+}
+_ENGLISH_TENS = {
+    20: "twenty", 30: "thirty", 40: "forty", 50: "fifty",
+    60: "sixty", 70: "seventy", 80: "eighty", 90: "ninety",
+}
+
+
+def int_to_english(n: int) -> str:
+    """Converts a non-negative integer to English words (0 -> 'zero')."""
+    if n < 0:
+        return "minus " + int_to_english(-n)
+    if n < 20:
+        return _ENGLISH_ONES[n]
+    if n < 100:
+        tens, rem = divmod(n, 10)
+        base = _ENGLISH_TENS[tens * 10]
+        return base if rem == 0 else f"{base} {_ENGLISH_ONES[rem]}"
+    if n < 1000:
+        hundreds, rem = divmod(n, 100)
+        head = f"{_ENGLISH_ONES[hundreds]} hundred"
+        return head if rem == 0 else f"{head} {int_to_english(rem)}"
+    if n < 1_000_000:
+        thousands, rem = divmod(n, 1000)
+        head = f"{int_to_english(thousands)} thousand"
+        return head if rem == 0 else f"{head} {int_to_english(rem)}"
+    millions, rem = divmod(n, 1_000_000)
+    head = f"{int_to_english(millions)} million"
+    return head if rem == 0 else f"{head} {int_to_english(rem)}"
+
+
+def int_to_english_indian(n: int) -> str:
+    """English words using Indian grouping: 5,000,000 -> 'fifty lakhs'."""
+    if n < 0:
+        return "minus " + int_to_english_indian(-n)
+    if n >= 10_000_000:
+        crores, rem = divmod(n, 10_000_000)
+        head = f"{int_to_english(crores)} crore" + ("" if crores == 1 else "s")
+        return head if rem == 0 else f"{head} {int_to_english_indian(rem)}"
+    if n >= 100_000:
+        lakhs, rem = divmod(n, 100_000)
+        head = f"{int_to_english(lakhs)} lakh" + ("" if lakhs == 1 else "s")
+        return head if rem == 0 else f"{head} {int_to_english_indian(rem)}"
+    if n >= 1000:
+        thousands, rem = divmod(n, 1000)
+        head = f"{int_to_english(thousands)} thousand"
+        return head if rem == 0 else f"{head} {int_to_english_indian(rem)}"
+    return int_to_english(n)
+
+
+def digits_to_english(digits: str) -> str:
+    """Digit-by-digit English for the fractional part of a decimal."""
+    return " ".join(_ENGLISH_ONES[int(ch)] for ch in digits if ch.isdigit())
+
+
+def english_number_text(raw: str) -> str:
+    """'50' -> 'fifty', '1.25' -> 'one point two five'."""
+    raw = raw.strip()
+    if "." in raw:
+        whole, frac = raw.split(".", 1)
+        whole_word = int_to_english(int(whole)) if whole else "zero"
+        return f"{whole_word} point {digits_to_english(frac)}"
+    return int_to_english(int(raw))
+
+
+
 # Ordinals: 1st -> మొదటి, 23rd -> ఇరవై మూడవ
 _TELUGU_ORDINALS = {
     0: "సున్నావ", 1: "మొదటి", 2: "రెండవ", 3: "మూడవ", 4: "నాలుగవ", 5: "ఐదవ",
@@ -239,7 +314,6 @@ _TELUGU_LOANWORDS = {
     "bank": "బ్యాంక్",
     "site": "సైట్",
     "visit": "విజిట్",
-    "emi": "ఈఎంఐ",
     "email": "ఈమెయిల్",
     "gmail": "జీమెయిల్",
     "online": "ఆన్‌లైన్",
@@ -417,6 +491,38 @@ _BHK_RE = re.compile(r"\b(\d+)\s*BHK\b", re.IGNORECASE)
 _SQFT_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:sq\.?\s*ft\.?|sqft|sft)\b", re.IGNORECASE)
 _SQYD_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:sq\.?\s*yds?\.?|sqyd)\b", re.IGNORECASE)
 
+# English-unit pass (mixed style): digits + a unit Indians say in English.
+_EN_BHK_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*BHK\b", re.IGNORECASE)
+_EN_RANGE_CURRENCY_RE = re.compile(
+    _RUPEE_PREFIX + r"?\s*(\d+(?:\.\d+)?)\s*[-\u2013]\s*(\d+(?:\.\d+)?)\s*"
+    r"(Cr|crores?|lakhs?|lacs?)(?=$|[\s.,!?])",
+    re.IGNORECASE,
+)
+_EN_CRORE_RE = re.compile(
+    r"(?:" + _RUPEE_PREFIX + r"\s*)?(\d+(?:\.\d+)?)\s*"
+    r"(?:Cr|crores?)(?=$|[\s.,!?])",
+    re.IGNORECASE,
+)
+_EN_LAKH_RE = re.compile(
+    r"(?:" + _RUPEE_PREFIX + r"\s*)?(\d+(?:\.\d+)?)\s*"
+    r"(?:lakhs?|lacs?|L)(?=$|[\s.,!?])",
+    re.IGNORECASE,
+)
+
+# Telugu spellings the model may already emit; map the ones that Cartesia
+# mispronounces back to the English term.
+_TELUGU_TERM_TO_ENGLISH = {
+    "బీహెచ్‌కే": "BHK",
+    "లక్షలు": "lakhs",
+    "లక్షల": "lakhs",
+    "లక్ష": "lakh",
+}
+_TELUGU_TERM_RE = re.compile(
+    r"(?<![" + _TELUGU_RANGE + r"])(" + "|".join(
+        re.escape(k) for k in sorted(_TELUGU_TERM_TO_ENGLISH, key=len, reverse=True)
+    ) + r")(?![" + _TELUGU_RANGE + r"])"
+)
+
 # 10-digit Indian phone numbers, optionally with +91 and spaces/dashes.
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?(?:\d[\s-]?){10}(?!\d)")
 
@@ -501,6 +607,11 @@ class OutputNormalizer:
         level = (emphasis or os.environ.get("TTS_EMPHASIS", "on")).strip().lower()
         self.emphasis_on = level not in {"off", "0", "false", "no"}
         self.max_emphasis_per_chunk = max(0, int(max_emphasis_per_chunk))
+        # Real-estate units are said in English by Telugu callers: "two BHK",
+        # "fifty lakhs". Set TTS_NUMBER_STYLE=telugu to restore the old
+        # all-Telugu reading without touching any other behaviour.
+        style = os.environ.get("TTS_NUMBER_STYLE", "mixed").strip().lower()
+        self.english_units = style not in {"telugu", "te", "off", "0", "false", "no"}
 
     def normalize(self, text: str) -> str:
         """Converts written numbers, currency, units, times, and markdown for speech."""
@@ -525,6 +636,14 @@ class OutputNormalizer:
 
         # Telephone numbers digit-by-digit (before amounts)
         out = _PHONE_RE.sub(self._replace_phone, out)
+
+        # Mixed style: numbers attached to English real-estate units stay
+        # English ("2 BHK" -> "two BHK", "50 lakhs" -> "fifty lakhs").
+        if self.english_units:
+            out = _EN_BHK_RE.sub(self._replace_bhk_en, out)
+            out = _EN_RANGE_CURRENCY_RE.sub(self._replace_range_en, out)
+            out = _EN_CRORE_RE.sub(self._replace_crore_en, out)
+            out = _EN_LAKH_RE.sub(self._replace_lakh_en, out)
 
         # Currency / amounts
         out = _RANGE_CURRENCY_RE.sub(self._replace_range, out)
@@ -584,6 +703,12 @@ class OutputNormalizer:
             lambda m: m.group(1)[:-1] + " రూపాయలు",
             out,
         )
+
+        # Terms Cartesia mispronounces in Telugu script -> English spelling.
+        if self.english_units:
+            out = _TELUGU_TERM_RE.sub(
+                lambda m: _TELUGU_TERM_TO_ENGLISH[m.group(1)], out
+            )
 
         # Drop CJK characters that multilingual models occasionally leak.
         out = _CJK_RE.sub("", out)
@@ -648,9 +773,11 @@ class OutputNormalizer:
         whole, frac = match.group(1), match.group(2)
         return f"{int_to_telugu(int(whole))} పాయింట్ {digits_to_telugu(frac)}"
 
-    @staticmethod
-    def _replace_rupees(match: re.Match[str]) -> str:
+    def _replace_rupees(self, match: re.Match[str]) -> str:
         raw = match.group(1)
+        # Large rupee amounts read naturally in English lakhs/crores.
+        if self.english_units and "." not in raw and int(raw) >= 100_000:
+            return f"{int_to_english_indian(int(raw))} rupees"
         # Small currency decimals are rupees + paisa, not bare decimals.
         if "." in raw:
             whole_s, frac_s = raw.split(".", 1)
@@ -665,6 +792,30 @@ class OutputNormalizer:
                     f"{int_to_telugu(frac, modifier=True)} {paisa_word}"
                 )
         return f"{raw} రూపాయలు"
+
+    @staticmethod
+    def _replace_bhk_en(match: re.Match[str]) -> str:
+        return f"{english_number_text(match.group(1))} BHK"
+
+    @staticmethod
+    def _replace_lakh_en(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        unit = "lakh" if float(raw) < 2 else "lakhs"
+        return f"{english_number_text(raw)} {unit}"
+
+    @staticmethod
+    def _replace_crore_en(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        unit = "crore" if float(raw) < 2 else "crores"
+        return f"{english_number_text(raw)} {unit}"
+
+    @staticmethod
+    def _replace_range_en(match: re.Match[str]) -> str:
+        low, high, unit = match.group(1), match.group(2), match.group(3).lower()
+        word = "crore" if unit.startswith("cr") else "lakhs"
+        return (
+            f"{english_number_text(low)} to {english_number_text(high)} {word}"
+        )
 
     @staticmethod
     def _replace_crore(match: re.Match[str]) -> str:

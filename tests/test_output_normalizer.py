@@ -36,28 +36,28 @@ def test_speech_chunker_preserves_numbers_and_flushes():
 
 def test_output_normalizer_currency_units_time_and_markdown():
     norm = OutputNormalizer()
-    assert norm.normalize("**₹1.25 Cr** ఫ్లాట్") == "ఒక కోటి ఇరవై ఐదు లక్షల ఫ్లాట్"
-    assert norm.normalize("₹2.5 Cr విల్లా") == "రెండు కోట్ల యాభై లక్షల విల్లా"
-    assert norm.normalize("1.25 కోట్లు") == "ఒక కోటి ఇరవై ఐదు లక్షలు"
-    assert norm.normalize("₹1.5 lakhs") == "ఒక లక్ష యాభై వేలు"
-    assert norm.normalize("₹ 30-40 లక్షలు") == "ముప్పై నుండి నలభై లక్షలు"
-    assert norm.normalize("70-80 lakhs budget") == "డెబ్బై నుండి ఎనభై లక్షల బడ్జెట్"
-    assert norm.normalize("1,450 sq ft 3BHK") == "వెయ్యి నాలుగు వందల యాభై స్క్వేర్ ఫీట్ మూడు బీహెచ్‌కే"
+    assert norm.normalize("**₹1.25 Cr** ఫ్లాట్") == "one point two five crore ఫ్లాట్"
+    assert norm.normalize("₹2.5 Cr విల్లా") == "two point five crores విల్లా"
+    assert norm.normalize("1.25 కోట్లు") == "ఒక కోటి ఇరవై ఐదు lakhs"
+    assert norm.normalize("₹1.5 lakhs") == "one point five lakh"
+    assert norm.normalize("₹ 30-40 లక్షలు") == "ముప్పై నుండి నలభై lakhs"
+    assert norm.normalize("70-80 lakhs budget") == "seventy to eighty lakhs బడ్జెట్"
+    assert norm.normalize("1,450 sq ft 3BHK") == "వెయ్యి నాలుగు వందల యాభై స్క్వేర్ ఫీట్ three BHK"
     assert norm.normalize("సైట్ విజిట్ 11:30 AM లేదా 4:00 PM") == (
         "సైట్ విజిట్ ఉదయం పదకొండు గంటలు ముప్పై నిమిషాలు "
         "లేదా సాయంత్రం నాలుగు గంటలు"
     )
     assert norm.normalize("50% loan") == "యాభై శాతం లోన్"
-    assert norm.normalize("50 లక్షలు") == "యాభై లక్షలు"
+    assert norm.normalize("50 లక్షలు") == "యాభై lakhs"
     assert norm.normalize("9876543210") == "తొమ్మిది ఎనిమిది ఏడు ఆరు ఐదు నాలుగు మూడు రెండు ఒకటి సున్నా"
 
 
 def test_indian_grouping_and_rupee_decimals():
     norm = OutputNormalizer()
     # Indian grouping must become a lakh/crore amount, not digit-by-digit.
-    assert norm.normalize("₹50,00,000") == "యాభై లక్షల రూపాయలు"
-    assert norm.normalize("₹1,50,000") == "ఒక లక్ష యాభై వేల రూపాయలు"
-    assert norm.normalize("5000000") == "యాభై లక్షలు"
+    assert norm.normalize("₹50,00,000") == "fifty lakhs rupees"
+    assert norm.normalize("₹1,50,000") == "one lakh fifty thousand rupees"
+    assert norm.normalize("5000000") == "యాభై lakhs"
     assert norm.normalize("₹500") == "ఐదు వందల రూపాయలు"
     # Currency decimals become rupees + paisa (Sunitha & Sunitha Devi, §4.1.3).
     assert norm.normalize("₹4.50") == "నాలుగు రూపాయలు యాభై పైసలు"
@@ -76,7 +76,26 @@ def test_units_loanwords_and_pronunciation():
     assert norm.normalize("WhatsApp లో message పంపుతాను") == "వాట్సాప్లో మెసేజ్ పంపుతాను"
     # "sir" must sound like "saar" in Telugu.
     assert norm.normalize("సర్, చెప్పండి") == "సార్, చెప్పండీ"
-    assert norm.normalize("యాబై లక్షలు") == "యాభై లక్షలు"
+    assert norm.normalize("యాబై లక్షలు") == "యాభై lakhs"
+
+
+def test_mixed_english_units_for_real_estate(monkeypatch):
+    norm = OutputNormalizer()
+    # Callers say these units in English even in a Telugu sentence.
+    assert norm.normalize("2 BHK") == "two BHK"
+    assert norm.normalize("3BHK") == "three BHK"
+    assert norm.normalize("50 lakhs") == "fifty lakhs"
+    assert norm.normalize("1.25 Cr") == "one point two five crore"
+    assert norm.normalize("₹50,00,000") == "fifty lakhs rupees"
+    assert norm.normalize("EMI 45,000") == "EMI నలభై ఐదు వేలు"
+    # The model may already write the unit in Telugu; fix the mispronounced word.
+    assert norm.normalize("యాభై లక్షలు") == "యాభై lakhs"
+
+    # Safety switch: restore the previous all-Telugu reading.
+    monkeypatch.setenv("TTS_NUMBER_STYLE", "telugu")
+    telugu = OutputNormalizer()
+    assert telugu.normalize("2 BHK") == "రెండు బీహెచ్‌కే"
+    assert telugu.normalize("50 lakhs") == "యాభై లక్షలు"
 
 
 def test_time_of_day_and_percent_range():
@@ -103,8 +122,8 @@ def test_emphasis_and_discourse_prosody():
 def test_full_reply_normalization():
     norm = OutputNormalizer()
     spoken = norm.normalize("మీ బడ్జెట్ ₹50,00,000 ఉంటే, 3BHK ఫ్లాట్ చూపిస్తాను.")
-    assert "యాభై లక్షల రూపాయలు" in spoken
-    assert "మూడు బీహెచ్‌కే" in spoken
+    assert "fifty lakhs rupees" in spoken
+    assert "three BHK" in spoken
     assert "₹" not in spoken
     assert "," not in spoken or "50,00" not in spoken
 
@@ -119,7 +138,7 @@ def test_stream_normalize_for_tts_async():
 
     chunks = asyncio.run(_collect())
     joined = " ".join(c.strip() for c in chunks)
-    assert "డెబ్బై లక్షలు" in joined
+    assert "seventy lakhs" in joined
     assert "ఉదయం పదకొండు గంటలు ముప్పై నిమిషాలు" in joined
 
 
