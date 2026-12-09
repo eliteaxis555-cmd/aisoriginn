@@ -109,6 +109,32 @@ agent.greeting_start    mode=tts
 | `ModuleNotFoundError: No module named 'tzdata'` | Windows/Linux zoneinfo | Already pinned in requirements |
 | Agent registers then disconnects | Wrong `LIVEKIT_*` keys or URL | Recheck LiveKit project credentials |
 | Agent joins but no audio | Provider key invalid or out of credits | Check dashboard provider keys |
+| Greeting is the built-in "మీకు ఏ ప్రాంతంలో ఇల్లు కావాలి?" | Dashboard config did not load, so `GREETING_TEXT` was used | Run `python scripts/check_platform.py`; check the `platform.config_missing_using_defaults` log |
+| Call row appears but stays "live" with no details | `call.ended` never reached the dashboard (URL, secret, or old dashboard build) | Open Settings → System health on the deployed dashboard; redeploy from the latest commit |
+
+## Google Cloud notes
+
+- The **dashboard** can run on Cloud Run, but `/api/agent/v1/*` must be
+  reachable from the agent. Either allow unauthenticated invocations on the
+  service (the app has its own login) or send a Google ID token. A 403 from
+  Cloud Run looks exactly like "config did not load".
+- The **agent** is a long-running LiveKit worker, not a web service. Run it on a
+  GCE VM, GKE, or a Cloud Run service with `min-instances=1`, CPU always
+  allocated, and no request timeout. A request-driven Cloud Run instance can be
+  frozen or scaled to zero and will drop the LiveKit WebSocket.
+- `PLATFORM_BASE_URL` must be the **public** dashboard URL, not `localhost` and
+  not an internal container address.
+- After deploying, run this on the agent host:
+
+```bash
+python scripts/check_platform.py
+```
+
+It prints the exact agent, first message, voice and model the call will use, or
+the reason the config failed. The agent log should contain
+`platform.config_loaded`; if it contains
+`platform.config_missing_using_defaults`, the greeting will be the built-in
+default and the dashboard never received the call details.
 
 ## Important: campaigns are a separate process
 

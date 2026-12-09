@@ -394,6 +394,8 @@ def build_call_ended_payload(
         "reasoning_tokens": int(_num(streaming.get("total_reasoning_tokens")) or 0),
         "characters": int(_num(streaming.get("total_tts_characters")) or 0),
     }
+    config_source = str(call_data.get("agent_config_source") or "dashboard")
+    usage["config_source"] = config_source
     usage = {key: value for key, value in usage.items() if value is not None}
 
     latency_payload = {
@@ -430,12 +432,18 @@ def build_call_ended_payload(
         issues.append(
             f"{streaming['preemptive_cancelled_attempts']} preemptive attempt(s) cancelled"
         )
+    if config_source == "default":
+        issues.append(
+            "greeting used the built-in default — dashboard config was not loaded"
+        )
     if status and status.upper() not in ("COMPLETED", "NORMAL"):
         issues.append(f"ended with status {status.lower()}")
 
     interruptions = streaming.get("interruptions")
     if interruptions is None:
         interruptions = sum(1 for turn in turns_raw if turn.get("interrupted"))
+
+    avg_response = _num(latency.get("avg_e2e_ms")) or _num(streaming.get("avg_e2e_ms"))
 
     return {
         "call_id": ctx.call_id,
@@ -450,7 +458,9 @@ def build_call_ended_payload(
         "turns": turns,
         "consent": bool(consent) if consent is not None else None,
         "do_not_call": opted_out,
-        "avg_response_ms": _num(latency.get("avg_e2e_ms")) or _num(streaming.get("avg_e2e_ms")),
+        # The dashboard column is an integer; a float here used to make the
+        # whole call.ended request fail and leave the call stuck "live".
+        "avg_response_ms": round(avg_response) if avg_response else None,
         "interruption_count": interruptions,
         "end_reason": status.lower(),
         "disclosure_played": True,

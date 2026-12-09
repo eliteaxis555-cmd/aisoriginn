@@ -1201,9 +1201,25 @@ async def entrypoint(ctx: JobContext) -> None:
             has_config=bool(platform_config),
             has_lead=bool(platform_lead),
         )
+        if not platform_config:
+            # The dashboard is unreachable or rejected the agent secret. The
+            # call still runs, but it will use the built-in default greeting
+            # instead of the dashboard's first message. Make that impossible to
+            # miss in the deployment logs.
+            log.error(
+                "platform.config_missing_using_defaults",
+                agent_id=platform_ctx.agent_id,
+                base_url=os.environ.get("PLATFORM_BASE_URL", ""),
+                hint=(
+                    "Check PLATFORM_BASE_URL is the public dashboard URL, "
+                    "PLATFORM_AGENT_SECRET matches agent_credentials, and the "
+                    "dashboard is reachable from this machine."
+                ),
+            )
 
     # 2. Initialize tracking & pipeline state
     platform_agent_cfg = (platform_config or {}).get("agent") or {}
+    config_source = "dashboard" if platform_agent_cfg else "default"
     behavior_cfg = platform_agent_cfg.get("behavior") or {}
     qualification_fields = [
         QualificationField.from_dict(item)
@@ -1267,6 +1283,7 @@ async def entrypoint(ctx: JobContext) -> None:
         first_message_chars=len(first_message),
         first_message_preview=first_message[:60],
         first_message_source="dashboard" if configured_first_message else "default",
+        config_source=config_source,
     )
 
     validate_environment(platform_providers, platform_agent_cfg)
@@ -1872,6 +1889,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 latency,
                 agent_history=getattr(session_voice, "history", None),
             )
+            call_data["agent_config_source"] = config_source
             await platform.call_ended(platform_ctx, call_data, status=status)
             log.info("platform.call_ended_sent", call_id=platform_ctx.call_id)
         except Exception as exc:
@@ -1944,6 +1962,7 @@ async def entrypoint(ctx: JobContext) -> None:
         mode="tts",
         chars=len(greeting_text),
         preview=greeting_text[:60],
+        config_source=config_source,
     )
     greeting_handle = session_voice.say(greeting_text)
     # SpeechHandle.wait_for_playout() provides a clean coroutine for asyncio.create_task
