@@ -252,7 +252,7 @@ async function endCall(orgId: string, agentId: string, body: Record<string, unkn
       },
       tool_error_count: Number(body.tool_error_count ?? 0) || 0,
       interruption_count: Number(body.interruption_count ?? 0) || 0,
-      avg_response_ms: Number(body.avg_response_ms ?? 0) || null,
+      avg_response_ms: Math.round(Number(body.avg_response_ms ?? 0)) || null,
       end_reason: body.end_reason ? String(body.end_reason) : null,
       disclosure_played: body.disclosure_played === true,
     })
