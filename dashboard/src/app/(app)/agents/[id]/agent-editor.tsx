@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import * as React from "react";
 import Link from "next/link";
@@ -77,9 +77,9 @@ const TABS = [
 ] as const;
 
 const VOICE_SUGGESTIONS = [
-  { id: "db704b21-d067-4cfd-8725-0816d5b29f39", label: "Telugu — Vaani (current key)" },
-  { id: "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3", label: "Telugu — Meera (legacy key)" },
-  { id: "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d", label: "Telugu — Alternate" },
+  { id: "db704b21-d067-4cfd-8725-0816d5b29f39", label: "Telugu â€” Vaani (current key)" },
+  { id: "902c6d4a-08ed-42c5-b01a-7bf8f8ce4ed3", label: "Telugu â€” Meera (legacy key)" },
+  { id: "26bfa541-7cb2-49b2-a2a2-c07cfec33e9d", label: "Telugu â€” Alternate" },
 ];
 
 interface ProviderStatus {
@@ -154,7 +154,7 @@ export function AgentEditor({
   const [publishOpen, setPublishOpen] = React.useState(false);
   const [versionNote, setVersionNote] = React.useState("");
   const [testOpen, setTestOpen] = React.useState(false);
-  const [testLead, setTestLead] = React.useState("Srinivas Rao · +919876510000");
+  const [testLead, setTestLead] = React.useState("Srinivas Rao Â· +919876510000");
   const [activeVersionId, setActiveVersionId] = React.useState(agent.active_version_id);
   const [savedKeys, setSavedKeys] = React.useState<ProviderStatus>(providerStatus);
   const [keyValues, setKeyValues] = React.useState({ groq: "", soniox: "", cartesia: "" });
@@ -387,6 +387,23 @@ Disclosure (spoken first): ${form.disclosure}`;
     router.refresh();
   };
 
+  // A test call always uses the saved row, so save the visible form first.
+  // Otherwise an edit made a second ago looks like "the setting is ignored".
+  const openTestCall = async () => {
+    if (canWrite) {
+      setSaving(true);
+      const result = await saveAgentDraftAction(agent.id, buildInput(), toolPayload, [...linkedDocs]);
+      setSaving(false);
+      if (!result.ok) {
+        toast.error(result.message);
+        return;
+      }
+      setDirty(false);
+      router.refresh();
+    }
+    setTestOpen(true);
+  };
+
   const publish = async () => {
     setPublishing(true);
     const result = await publishAgentAction(
@@ -567,7 +584,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                     className="min-h-[86px] font-telugu text-[13px] leading-[1.8]"
                   />
                   <FieldHint>
-                    Spoken exactly as written. Keep it short — it is read aloud before the caller replies.
+                    Spoken exactly as written. Keep it short â€” it is read aloud before the caller replies.
                   </FieldHint>
                 </div>
 
@@ -593,7 +610,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                     </Button>
                   </div>
                   <p className="text-[11px] text-muted-foreground">
-                    These are values you already know about the lead — not questions. Use{" "}
+                    These are values you already know about the lead â€” not questions. Use{" "}
                     <code className="rounded bg-surface-muted px-1 font-mono text-[10.5px]">{`{{name}}`}</code>{" "}
                     in the prompt or first message. The agent's questions come from the system prompt,
                     not from this list.
@@ -665,7 +682,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                   />
                   <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-muted-foreground">
                     <span>{form.prompt.length} characters</span>
-                    <span>≈ {Math.round(form.prompt.length / 4)} tokens</span>
+                    <span>â‰ˆ {Math.round(form.prompt.length / 4)} tokens</span>
                   </div>
                 </CardContent>
               </Card>
@@ -825,7 +842,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                       {previewing ? <Loader2 className="animate-spin" /> : <Volume2 />} Preview voice
                     </Button>
                     <span className="pb-1 text-[11px] text-muted-foreground">
-                      “నమస్కారం, నేను ప్రియా మాట్లాడుతున్నాను.”
+                      â€œà°¨à°®à°¸à±à°•à°¾à°°à°‚, à°¨à±‡à°¨à± à°ªà±à°°à°¿à°¯à°¾ à°®à°¾à°Ÿà±à°²à°¾à°¡à±à°¤à±à°¨à±à°¨à°¾à°¨à±.â€
                     </span>
                   </div>
                 </div>
@@ -849,9 +866,9 @@ Disclosure (spoken first): ${form.disclosure}`;
 
                   {(
                     [
-                      { key: "groq" as const, label: "Groq API key", hint: "LLM + Whisper", placeholder: "gsk_…" },
-                      { key: "soniox" as const, label: "Soniox API key", hint: "Telugu STT", placeholder: "…" },
-                      { key: "cartesia" as const, label: "Cartesia API key", hint: "Telugu TTS", placeholder: "sk_car_…" },
+                      { key: "groq" as const, label: "Groq API key", hint: "LLM + Whisper", placeholder: "gsk_â€¦" },
+                      { key: "soniox" as const, label: "Soniox API key", hint: "Telugu STT", placeholder: "â€¦" },
+                      { key: "cartesia" as const, label: "Cartesia API key", hint: "Telugu TTS", placeholder: "sk_car_â€¦" },
                     ]
                   ).map((field) => (
                     <div key={field.key} className="space-y-1">
@@ -859,7 +876,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                         <Label htmlFor={`agent-key-${field.key}`}>{field.label}</Label>
                         {savedKeys[field.key] ? (
                           <Badge tone="success" size="sm">
-                            saved ••••{savedKeys[field.key]}
+                            saved â€¢â€¢â€¢â€¢{savedKeys[field.key]}
                           </Badge>
                         ) : (
                           <Badge tone="muted" size="sm">
@@ -877,7 +894,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                         }
                         placeholder={
                           savedKeys[field.key]
-                            ? `••••${savedKeys[field.key]} (saved)`
+                            ? `â€¢â€¢â€¢â€¢${savedKeys[field.key]} (saved)`
                             : field.placeholder
                         }
                         className="font-mono text-[12px]"
@@ -915,9 +932,9 @@ Disclosure (spoken first): ${form.disclosure}`;
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="low">Low — wait longer</SelectItem>
+                        <SelectItem value="low">Low â€” wait longer</SelectItem>
                         <SelectItem value="medium">Medium</SelectItem>
-                        <SelectItem value="high">High — respond quickly</SelectItem>
+                        <SelectItem value="high">High â€” respond quickly</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -1000,7 +1017,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                       <p className="text-[12.5px] font-semibold">Qualification fields</p>
                       <p className="text-[11px] text-muted-foreground">
                         Leave empty for the built-in real-estate flow (location, budget, property
-                        type, BHK, timeline, consent). Add fields to replace it for this agent —
+                        type, BHK, timeline, consent). Add fields to replace it for this agent â€”
                         e.g. class_grade, syllabus, branch, visit_timeline.
                       </p>
                     </div>
@@ -1197,7 +1214,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-[12.5px] font-medium">{document.title}</p>
                         <p className="text-[10.5px] text-muted-foreground">
-                          {document.chunk_count} chunks · {document.language} · {document.status}
+                          {document.chunk_count} chunks Â· {document.language} Â· {document.status}
                         </p>
                       </div>
                       {document.status !== "ready" ? (
@@ -1235,7 +1252,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                       <FieldHint>
                         Add it under{" "}
                         <Link href="/settings/providers" className="text-primary underline">
-                          Settings → Provider keys
+                          Settings â†’ Provider keys
                         </Link>
                         .
                       </FieldHint>
@@ -1264,7 +1281,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                     The worker joins any room it is dispatched to. The room metadata tells it which agent
                     to load, so a new agent does not need a separate deployment.
                   </p>
-                  <Button variant="outline" size="sm" onClick={() => setTestOpen(true)}>
+                  <Button variant="outline" size="sm" onClick={openTestCall}>
                     <FlaskConical /> Start test call
                   </Button>
                 </CardContent>
@@ -1282,7 +1299,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                     >
                       <span className="tabular text-[11.5px]">
                         {number.e164}
-                        {number.label ? ` · ${number.label}` : ""}
+                        {number.label ? ` Â· ${number.label}` : ""}
                       </span>
                       <Badge tone="success" size="sm">
                         routed
@@ -1293,7 +1310,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                     <p className="px-1 py-2 text-[11.5px] text-muted-foreground">
                       No numbers routed yet. Add one under{" "}
                       <Link href="/settings/numbers" className="text-primary underline">
-                        Settings → Numbers
+                        Settings â†’ Numbers
                       </Link>
                       .
                     </p>
@@ -1383,7 +1400,7 @@ Disclosure (spoken first): ${form.disclosure}`;
                     The browser joins a LiveKit room, the agent speaks first, and the live transcript
                     appears below.
                   </p>
-                  <Button className="mt-3" size="sm" onClick={() => setTestOpen(true)}>
+                  <Button className="mt-3" size="sm" onClick={openTestCall}>
                     <Mic /> Start test call
                   </Button>
                 </div>
@@ -1416,7 +1433,7 @@ Disclosure (spoken first): ${form.disclosure}`;
             </div>
             <div className="flex items-center justify-between">
               <span className="text-[11.5px] text-muted-foreground">Published version</span>
-              <span className="tabular text-[12px] font-medium">v{agent.published_version ?? "—"}</span>
+              <span className="tabular text-[12px] font-medium">v{agent.published_version ?? "â€”"}</span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-[11.5px] text-muted-foreground">Calls (7 days)</span>
@@ -1550,3 +1567,4 @@ Disclosure (spoken first): ${form.disclosure}`;
 export function initialsFor(name: string) {
   return initials(name);
 }
+
