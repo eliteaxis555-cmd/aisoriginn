@@ -346,8 +346,8 @@ class TeluguRealEstateAgent(Agent):
     def _on_agent_state_changed(self, ev: Any) -> None:
         """Close the call after the final reply finished playing.
 
-        This only fires on speaking -> listening transitions. It schedules a
-        task; it never awaits anything, so it cannot add latency to a turn.
+        Only fires on speaking/thinking -> listening transitions, and only when
+        a final turn was requested. A normal turn never reaches the body.
         """
         if not self._end_after_playout or self._session_closed:
             return
@@ -368,14 +368,12 @@ class TeluguRealEstateAgent(Agent):
         self._end_after_playout = True
         self._end_reason = reason
         log.info("agent.end_requested", reason=reason, turn_id=self._session.current_turn_id)
-        # Backstop: if the SDK never reports speaking -> listening (empty reply,
-        # provider error), still hang up instead of looping the call forever.
-        self._schedule_close(12.0)
 
     def _schedule_close(self, delay: float) -> None:
         if self._session_closed:
             return
         self._session_closed = True
+        self._end_after_playout = True
 
         async def _close() -> None:
             try:
@@ -385,7 +383,12 @@ class TeluguRealEstateAgent(Agent):
             except Exception as exc:
                 log.warning("agent.session_aclose_failed", error=str(exc))
 
-        self._disconnect_task = asyncio.create_task(_close())
+        try:
+            self._disconnect_task = asyncio.create_task(_close())
+        except RuntimeError as exc:
+            # Called from a thread without an event loop (SDK event dispatch).
+            log.warning("agent.close_schedule_failed", error=str(exc))
+            self._session_closed = False
 
     def _closing_text(self) -> str:
         return self._closing_message or DEFAULT_CLOSING_MESSAGE
@@ -721,21 +724,6 @@ class TeluguRealEstateAgent(Agent):
         async for chunk in retry:
             yield chunk
 
-    def chat_ctx(self) -> lk_llm.ChatContext:
-        """The SDK's canonical context, with current facts injected.
-
-        Reading the private ``Agent._chat_ctx`` directly returns the context
-        saved at the last commit, so rolling the history between turns dropped
-        the newest exchange and the model could ask an answered question again.
-        ``Agent.chat_ctx()`` always includes the in-flight turn.
-        """
-        ctx = Agent.chat_ctx(self)
-        try:
-            self._inject_fresh_context(ctx)
-        except Exception as exc:
-            log.warning("pipeline.context_injection_failed", error=str(exc))
-        return ctx
-
     def _inject_fresh_context(self, chat_ctx: lk_llm.ChatContext) -> None:
         """Replace the dynamic-context message with the current facts + partial speculation."""
         speculation: Optional[dict[str, Any]] = None
@@ -867,22 +855,18 @@ class TeluguRealEstateAgent(Agent):
                 except Exception:
                     pass
 
-    async def sync_rolling_chat_ctx(self, max_exchanges: int = 10) -> None:
+    async def sync_rolling_chat_ctx(self, max_exchanges: int = 2) -> None:
         """
-        Keeps the chat context trimmed to:
+        Keeps `self.chat_ctx` trimmed to:
           1. Stable SYSTEM_PROMPT (index 0, for Groq prefix caching)
-          2. The last `max_exchanges` (user+assistant) turns
-          3. Latest `dynamic_context` system message
+          2. Only the last `max_exchanges` (user+assistant) turns
+          3. Latest `dynamic_context` system message at the end
 
-        Kept generous on purpose: the known facts are restated in the dynamic
-        context every turn, so a longer history only helps the model see that a
-        question was already asked and answered.
-
-        Updating the context between turns ensures LiveKit's `preemptive_generation`
+        Updating `self.chat_ctx` between turns ensures LiveKit's `preemptive_generation`
         runs with up-to-date facts and is NOT invalidated inside `on_user_turn_completed`.
         """
         try:
-            current_items = list(Agent.chat_ctx(self).items)
+            current_items = list(self.chat_ctx.items)
         except Exception:
             return
 
@@ -963,18 +947,6 @@ class TeluguRealEstateAgent(Agent):
                 await room.disconnect()
         except Exception as e:
             log.warning("agent.opt_out_disconnect_error", error=str(e))
-
-    async def _handle_final_farewell(self, farewell_handle: Any) -> None:
-        """Let the closing sentence finish, then end the session and save the call."""
-        try:
-            if hasattr(farewell_handle, "wait_for_playout"):
-                await farewell_handle.wait_for_playout()
-            elif hasattr(farewell_handle, "__await__"):
-                await farewell_handle
-        except Exception as e:
-            log.warning("agent.final_farewell_playout_error", error=str(e))
-        log.info("agent.final_farewell_complete", session_id=self._session_id)
-        self._schedule_close(0.6)
 
     async def on_user_turn_completed(
         self,
@@ -1184,7 +1156,10 @@ class TeluguRealEstateAgent(Agent):
                 )
             self._latency.log_turn_report(turn_id=current_turn_id)
             farewell_handle = self._agent_session.say(closing)
-            asyncio.create_task(self._handle_final_farewell(farewell_handle))
+            # Same guarded path the opt-out farewell already uses: wait for
+            # playout, then disconnect. A failure here can never escape into
+            # the job and take the caller down with it.
+            asyncio.create_task(self._handle_opt_out_farewell(farewell_handle))
             raise StopResponse()
 
         # 5. Handle Direct Response (qualification question)
@@ -1223,7 +1198,6 @@ class TeluguRealEstateAgent(Agent):
         # preemptive reply is never invalidated and no latency is added.
         if self._call_logger:
             self._call_logger.record_turn_response(current_turn_id, "[LLM Generation]", "LLM_GENERATE")
-
         stable_system_prompt = self._stable_prompt()
         if not any(getattr(item, "role", None) == "system" for item in turn_ctx.items):
             turn_ctx.items.insert(
