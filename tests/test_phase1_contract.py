@@ -375,7 +375,7 @@ def test_llm_node_context_uses_speculative_facts(agent, session):
         if item.role == "system"
     )
     assert "location: Hyderabad" in system_text
-    assert "Next missing field to collect: budget_rupees" in system_text
+    assert "Next field to collect: budget_rupees" in system_text
 
 
 # ── Test 12: Bounded duplicate tracking ──────────────────────────────────────

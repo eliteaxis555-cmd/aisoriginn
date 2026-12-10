@@ -254,6 +254,48 @@ starts a real browser call. It lives in its own folder
 The middleware allowlists `/demo` and `/api/demo`; everything else still
 requires login. `GET /api/health` remains the public probe.
 
+## How calls end
+
+There is no transcript keyword matching for "no". Two mechanisms close a call:
+
+1. **Every field is collected.** When the policy returns `handoff`, the agent
+   speaks one closing sentence ("details noted, our agent will call you to
+   schedule…") and ends the session. This is state-driven (an empty field list),
+   so it cannot loop.
+2. **The model decides to close.** The prompt says: if the caller refuses, is
+   frustrated, or asks to stop, apologise, say goodbye, and end the reply with
+   `<<END>>`. That marker is stripped by `pipeline/end_marker.py` before TTS,
+   so it is never spoken, and the agent hangs up after the goodbye finishes.
+
+The only hardcoded end is an explicit opt-out ("stop calling / కాల్ చేయవద్దు"),
+which writes `do_not_call` and uses a fixed, unambiguous farewell.
+
+Why the agent used to re-ask answered questions, and what changed:
+
+- The dynamic "lead context" is now inserted **before** the caller's message
+  (and the rules say never to re-ask a Known fact), instead of trailing the
+  whole prompt where it was easy to under-weight.
+- Missing fields are computed from the same facts the model is shown, so
+  speculative (partial-transcript) facts can no longer make the prompt
+  contradict itself.
+- `sync_rolling_chat_ctx` now reads `Agent.chat_ctx()`. The old code read the
+  private `_chat_ctx` (the last committed state), so rolling the history
+  between turns could drop the newest exchange.
+- History window raised from 2 to 10 exchanges.
+- Preemptive generation is disabled by default for custom agents
+  (`PREEMPTIVE_GENERATION_CUSTOM=true` re-enables it). They have no regex fast
+  path for their fields, so the preemptive reply saw no answer and asked the
+  same question again. Priya keeps preemptive generation on.
+
+### Latency
+
+None of the above adds a network call or an await on the turn path:
+`build_dynamic_context` measured at ~7 µs/call, the marker filter at ~0.2 ms for
+a full reply, and the `chat_ctx` read is in-process. `sync_rolling_chat_ctx`
+stays an async task, never awaited inline.
+
+Set `behavior.closing_message` on an agent to customise the closing sentence.
+
 ## Cost per minute
 
 `scripts/cost_report.py` reads the real `calls.usage` JSONB and prints tokens,

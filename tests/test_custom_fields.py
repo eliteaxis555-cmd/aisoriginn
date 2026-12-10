@@ -39,7 +39,7 @@ def test_custom_fields_drive_the_policy_and_context():
     context = ContextBuilder().build_dynamic_context(session)
     assert "Class / Grade" in context
     assert "Preferred branch" in context
-    assert "Next missing field to collect" in context
+    assert "Next field to collect" in context
 
 
 def test_configured_question_is_spoken_without_the_llm():

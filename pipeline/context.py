@@ -22,6 +22,12 @@ from core.session import ConversationSession
 
 log = structlog.get_logger(__name__)
 
+# The LLM appends this to a reply when it has decided to close the call. It is
+# stripped before TTS, so the caller never hears it. Using a model-emitted
+# token keeps the "should we hang up?" decision with the LLM instead of
+# keyword-matching the transcript in Python.
+END_MARKER = "<<END>>"
+
 # ------------------------------------------------------------------------------
 # The Agent's Persona & Rules (System Prompt)
 # ------------------------------------------------------------------------------
@@ -109,6 +115,7 @@ class ContextBuilder:
         session: ConversationSession,
         facts_override: Optional[dict[str, Any]] = None,
         next_missing_override: Optional[str] = None,
+        final_turn: bool = False,
     ) -> str:
         """
         Returns changing, validated lead state separately from the stable system prompt.
@@ -129,48 +136,72 @@ class ContextBuilder:
         collected = {
             key: value
             for key, value in facts.items()
-            if value is not None and key != "opted_out"
+            if value is not None and value != [] and key != "opted_out"
         }
-        # Skipped fields must not appear as "unknown" or the LLM will ask them
-        # again after the loop guard has moved on.
+        # Compute missing from the SAME facts the model is being shown. Using
+        # session state here while showing speculative facts made the prompt
+        # contradict itself, which is one reason the model re-asked a question.
         if session.custom_mode:
-            missing = session.missing_custom_fields()
+            missing = [
+                field.key
+                for field in session.fields
+                if field.required
+                and facts.get(field.key) is None
+                and not session.is_field_skipped(field.key)
+            ]
         else:
             missing = [
-                k
-                for k, v in facts.items()
-                if v is None and not session.is_field_skipped(k)
+                key
+                for key, value in facts.items()
+                if value is None and key != "opted_out" and not session.is_field_skipped(key)
             ]
         if next_missing is None and missing:
             next_missing = missing[0]
+        if final_turn or not missing:
+            next_missing = None
 
         lines = [
             "Current validated lead context:",
-            "Use these values as the current state; do not invent missing information.",
+            "Known facts are final. Never ask about a fact listed under Known facts again, "
+            "even if it was answered many turns ago or is missing from the recent history.",
         ]
         if collected:
-            lines.append("Known facts:")
+            lines.append("Known facts (already answered — do not ask again):")
             lines.extend(
                 f"- {labels.get(key, key)}: {value}"
                 for key, value in collected.items()
             )
         if missing:
-            lines.append("Unknown facts:")
+            lines.append("Still missing:")
             lines.extend(f"- {labels.get(field, field)}" for field in missing)
         lines.append(f"Current qualification stage: {ctx['stage']}")
+
         if next_missing:
             lines.append(
-                f"Next missing field to collect: {labels.get(next_missing, next_missing)}"
+                f"Next field to collect: {labels.get(next_missing, next_missing)}"
             )
             lines.append(
-                "Instruction: Respond warmly and conversationally in Telugu (maximum 1-2 sentences). "
-                "Acknowledge the caller's last statement, and naturally ask about the next missing field. "
-                "Do NOT repeat the exact same wording as your previous question; if the caller did not answer clearly, rephrase gently or give brief examples."
+                "Instruction: Acknowledge the caller's last answer in Telugu (1-2 sentences), "
+                "then ask ONE natural question about ONLY that next field. "
+                "Do not ask about any field listed under Known facts. "
+                "Do not use the same wording as your previous question."
+            )
+            lines.append(
+                "If the caller is not interested, frustrated, or asks to stop, do not ask "
+                f"another question: apologise briefly, say a short goodbye, and end your "
+                f"reply with {END_MARKER} on its own line."
             )
         else:
             lines.append(
-                "Instruction: All qualification information is collected! "
-                "Thank the caller warmly in Telugu (1 short sentence) and inform them our agent will contact them soon."
+                "FINAL TURN: every required fact is collected. Do NOT ask any question."
+            )
+            lines.append(
+                "Say one short, warm closing sentence in Telugu: their details are noted, "
+                "our agent will contact them soon to schedule, thank them, and say goodbye."
+            )
+            lines.append(
+                f"End your reply with {END_MARKER} on its own line. "
+                "It is removed before speech, so never mention or read it."
             )
         return "\n".join(lines)
 

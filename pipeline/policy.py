@@ -88,15 +88,17 @@ _Q_CLARIFY_LOCATION = (
     "దయచేసి మళ్ళీ చెప్పగలరా?"
 )
 
+DEFAULT_CLOSING_MESSAGE = (
+    "మీ వివరాలు నమోదు చేసాం అండి. మా ఏజెంట్ త్వరలో మీకు సంప్రదించి షెడ్యూల్ చేస్తారు. "
+    "ధన్యవాదాలు, నమస్కారం."
+)
 _GOODBYE_OPT_OUT = (
     "అర్థమైంది. మీ సమయానికి ధన్యవాదాలు. మళ్ళీ అవసరమైతే తప్పకుండా సంప్రదించండి. నమస్కారం."
 )
 _GOODBYE_POLITE = (
     "ధన్యవాదాలు అండి. మళ్ళీ అవసరమైతే తప్పకుండా సంప్రదించండి. నమస్కారం."
 )
-_CONFIRM_HANDOFF = (
-    "మీ వివరాలు నమోదు చేసాం. మా ఏజెంట్ త్వరలో మీకు సంప్రదిస్తారు. ధన్యవాదాలు!"
-)
+_CONFIRM_HANDOFF = DEFAULT_CLOSING_MESSAGE
 
 # Markers that mean the caller is asking US something, not answering.
 _QUESTION_MARKERS = (

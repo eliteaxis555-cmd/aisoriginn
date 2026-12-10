@@ -58,8 +58,14 @@ from core.session import AgentFacts, ConversationSession, QualificationField
 from core.platform import PlatformClient, PlatformContext, resolve_context
 from pipeline.normalizer import Normalizer, ExtractionResult
 from pipeline.output_normalizer import stream_normalize_for_tts
-from pipeline.policy import PolicySelector, ResponseMode, is_customer_question
-from pipeline.context import ContextBuilder
+from pipeline.policy import (
+    DEFAULT_CLOSING_MESSAGE,
+    PolicySelector,
+    ResponseMode,
+    is_customer_question,
+)
+from pipeline.context import ContextBuilder, END_MARKER
+from pipeline.end_marker import strip_end_marker
 from pipeline.llm_extractor import (
     FACT_FIELDS,
     LLMExtractor,
@@ -264,10 +270,21 @@ def _is_tool_call_error(exc: BaseException) -> bool:
 # Appended to every agent's prompt (dashboard prompt or built-in). These are
 # platform rules, not per-agent copy: they keep refusals from turning into
 # repeated questions and keep replies short enough to speak.
-PLATFORM_RULES = """Platform conversation rules (always follow these):
-- If the caller says no, not interested, don't want it, stop, వద్దు, అక్కర్లేదు, or asks not to be called: do not ask the next qualification question. Acknowledge briefly, say a short goodbye in Telugu, and end the conversation.
+PLATFORM_RULES = f"""Platform conversation rules (always follow these):
+- The "Current validated lead context" message is authoritative. A field listed under
+  Known facts is already answered: never ask about it again, even if it is not visible
+  in the recent conversation history.
+- Ask at most ONE question per reply, and only about the field listed as
+  "Next field to collect". Never ask about a different field in the same reply.
+- If the caller says no, not interested, don't want it, stop, వద్దు, అక్కర్లేదు,
+  is frustrated, or asks not to be called: do not ask the next qualification question.
+  Apologise briefly, say a short goodbye in Telugu, and end your reply with {END_MARKER}
+  on its own line.
+- When the context says FINAL TURN, do not ask anything. Say one short closing sentence:
+  their details are noted, our agent will contact them soon to schedule, thank them,
+  and say goodbye. End with {END_MARKER}.
+- Never speak, spell out, or mention {END_MARKER}. It is removed before speech.
 - Never repeat a question the caller has already answered or refused.
-- Ask at most one question per reply, in one short spoken sentence.
 - Reply only in Telugu. Never use Chinese, Japanese, Korean, or English words, except proper names and technical terms the caller actually said.
 - If the caller asks a question, answer it in one short Telugu sentence first, then ask the next qualification question. Never ignore their question."""
 
@@ -291,6 +308,7 @@ class TeluguRealEstateAgent(Agent):
         call_logger: Optional[CallLogger] = None,
         extraction_manager: Optional[LLMExtractionManager] = None,
         instructions_override: Optional[str] = None,
+        closing_message: str = "",
     ) -> None:
         system_instructions = instructions_override or context_builder.build_system_prompt()
         super().__init__(
@@ -314,6 +332,63 @@ class TeluguRealEstateAgent(Agent):
         self._fact_sources: dict[str, int] = {}
         # Optional Soniox stt-rt-v6 agent-text bridge (set at session build time).
         self._soniox_send_agent_text: Optional[Any] = None
+        # Call-ending state. `_end_after_playout` is armed when the LLM appends
+        # END_MARKER or when every qualification field is collected. The session
+        # closes once the goodbye has finished playing, so the caller always
+        # hears it.
+        self._closing_message = (closing_message or "").strip()
+        self._end_after_playout = False
+        self._end_reason = ""
+        self._session_closed = False
+        self._disconnect_task: Optional[asyncio.Task] = None
+        self._agent_session.on("agent_state_changed", self._on_agent_state_changed)
+
+    def _on_agent_state_changed(self, ev: Any) -> None:
+        """Close the call after the final reply finished playing.
+
+        This only fires on speaking -> listening transitions. It schedules a
+        task; it never awaits anything, so it cannot add latency to a turn.
+        """
+        if not self._end_after_playout or self._session_closed:
+            return
+        new_state = getattr(ev, "new_state", None)
+        old_state = getattr(ev, "old_state", None)
+        if new_state == "listening" and old_state in ("speaking", "thinking"):
+            log.info(
+                "agent.farewell_played",
+                turn_id=self._session.current_turn_id,
+                reason=self._end_reason,
+            )
+            self._schedule_close(0.6)
+
+    def request_end(self, reason: str) -> None:
+        """Mark this as the last turn. Synchronous; no network, no waiting."""
+        if self._end_after_playout or self._session_closed:
+            return
+        self._end_after_playout = True
+        self._end_reason = reason
+        log.info("agent.end_requested", reason=reason, turn_id=self._session.current_turn_id)
+        # Backstop: if the SDK never reports speaking -> listening (empty reply,
+        # provider error), still hang up instead of looping the call forever.
+        self._schedule_close(12.0)
+
+    def _schedule_close(self, delay: float) -> None:
+        if self._session_closed:
+            return
+        self._session_closed = True
+
+        async def _close() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await self._agent_session.aclose()
+            except Exception as exc:
+                log.warning("agent.session_aclose_failed", error=str(exc))
+
+        self._disconnect_task = asyncio.create_task(_close())
+
+    def _closing_text(self) -> str:
+        return self._closing_message or DEFAULT_CLOSING_MESSAGE
 
     def _stable_prompt(self) -> str:
         """Dashboard prompt plus platform rules (stable for Groq prefix caching)."""
@@ -646,17 +721,35 @@ class TeluguRealEstateAgent(Agent):
         async for chunk in retry:
             yield chunk
 
+    def chat_ctx(self) -> lk_llm.ChatContext:
+        """The SDK's canonical context, with current facts injected.
+
+        Reading the private ``Agent._chat_ctx`` directly returns the context
+        saved at the last commit, so rolling the history between turns dropped
+        the newest exchange and the model could ask an answered question again.
+        ``Agent.chat_ctx()`` always includes the in-flight turn.
+        """
+        ctx = Agent.chat_ctx(self)
+        try:
+            self._inject_fresh_context(ctx)
+        except Exception as exc:
+            log.warning("pipeline.context_injection_failed", error=str(exc))
+        return ctx
+
     def _inject_fresh_context(self, chat_ctx: lk_llm.ChatContext) -> None:
         """Replace the dynamic-context message with the current facts + partial speculation."""
         speculation: Optional[dict[str, Any]] = None
+        final_turn = self._end_after_playout or self._session.next_missing_field is None
         if self._session.custom_mode:
             facts = dict(self._session.custom_facts)
             missing = self._session.missing_custom_fields()
             next_missing = missing[0] if missing else None
+            final_turn = final_turn or not missing
             dynamic_context = self._context_builder.build_dynamic_context(
                 self._session,
                 facts_override=facts,
                 next_missing_override=next_missing,
+                final_turn=final_turn,
             )
         else:
             facts = asdict(self._session.facts)
@@ -677,15 +770,17 @@ class TeluguRealEstateAgent(Agent):
                 },
             )
             next_missing = self._policy._next_missing_field(merged_facts, self._session)
+            final_turn = final_turn or next_missing is None
             dynamic_context = self._context_builder.build_dynamic_context(
                 self._session,
                 facts_override=facts,
                 next_missing_override=next_missing,
+                final_turn=final_turn,
             )
 
         # Keep the stable system prompt + conversation history byte-for-byte
-        # stable for Groq prefix caching. Only the trailing dynamic message moves.
-        chat_ctx.items[:] = [
+        # stable for Groq prefix caching. Only the dynamic message moves.
+        items = [
             item
             for item in chat_ctx.items
             if not (
@@ -694,10 +789,8 @@ class TeluguRealEstateAgent(Agent):
                 in (getattr(item, "text_content", None) or "")
             )
         ]
-        if not any(
-            getattr(item, "role", None) == "system" for item in chat_ctx.items
-        ):
-            chat_ctx.items.insert(
+        if not any(getattr(item, "role", None) == "system" for item in items):
+            items.insert(
                 0,
                 lk_llm.ChatMessage(
                     role="system",
@@ -705,9 +798,21 @@ class TeluguRealEstateAgent(Agent):
                 ),
             )
         if dynamic_context:
-            chat_ctx.items.append(
-                lk_llm.ChatMessage(role="system", content=[dynamic_context])
+            # Put the state immediately BEFORE the caller's last message. A
+            # trailing system message after the user turn is easy for the model
+            # to under-weight, which made it ask a field that was already in
+            # Known facts. Prefix caching is unaffected: the stable prompt and
+            # history stay in the same order.
+            insert_at = len(items)
+            for index in range(len(items) - 1, -1, -1):
+                if getattr(items[index], "role", None) == "user":
+                    insert_at = index
+                    break
+            items.insert(
+                insert_at,
+                lk_llm.ChatMessage(role="system", content=[dynamic_context]),
             )
+        chat_ctx.items[:] = items
 
         log.debug(
             "pipeline.context_injected",
@@ -740,8 +845,13 @@ class TeluguRealEstateAgent(Agent):
     async def _stream_with_agent_text(self, text: AsyncIterable[str]):
         sender = self._soniox_send_agent_text
         turn_open = False
+        # The model marks a closing turn with END_MARKER. Strip it before TTS
+        # (so it is never spoken) and arm the hangup for after playout.
+        filtered = strip_end_marker(
+            text, on_marker=lambda: self.request_end("llm_end_marker")
+        )
         try:
-            async for chunk in stream_normalize_for_tts(text):
+            async for chunk in stream_normalize_for_tts(filtered):
                 if sender is not None and chunk:
                     if not turn_open:
                         turn_open = True
@@ -757,18 +867,22 @@ class TeluguRealEstateAgent(Agent):
                 except Exception:
                     pass
 
-    async def sync_rolling_chat_ctx(self, max_exchanges: int = 2) -> None:
+    async def sync_rolling_chat_ctx(self, max_exchanges: int = 10) -> None:
         """
-        Keeps `self.chat_ctx` trimmed to:
+        Keeps the chat context trimmed to:
           1. Stable SYSTEM_PROMPT (index 0, for Groq prefix caching)
-          2. Only the last `max_exchanges` (user+assistant) turns
-          3. Latest `dynamic_context` system message at the end
+          2. The last `max_exchanges` (user+assistant) turns
+          3. Latest `dynamic_context` system message
 
-        Updating `self.chat_ctx` between turns ensures LiveKit's `preemptive_generation`
+        Kept generous on purpose: the known facts are restated in the dynamic
+        context every turn, so a longer history only helps the model see that a
+        question was already asked and answered.
+
+        Updating the context between turns ensures LiveKit's `preemptive_generation`
         runs with up-to-date facts and is NOT invalidated inside `on_user_turn_completed`.
         """
         try:
-            current_items = list(self.chat_ctx.items)
+            current_items = list(Agent.chat_ctx(self).items)
         except Exception:
             return
 
@@ -849,6 +963,18 @@ class TeluguRealEstateAgent(Agent):
                 await room.disconnect()
         except Exception as e:
             log.warning("agent.opt_out_disconnect_error", error=str(e))
+
+    async def _handle_final_farewell(self, farewell_handle: Any) -> None:
+        """Let the closing sentence finish, then end the session and save the call."""
+        try:
+            if hasattr(farewell_handle, "wait_for_playout"):
+                await farewell_handle.wait_for_playout()
+            elif hasattr(farewell_handle, "__await__"):
+                await farewell_handle
+        except Exception as e:
+            log.warning("agent.final_farewell_playout_error", error=str(e))
+        log.info("agent.final_farewell_complete", session_id=self._session_id)
+        self._schedule_close(0.6)
 
     async def on_user_turn_completed(
         self,
@@ -1036,6 +1162,29 @@ class TeluguRealEstateAgent(Agent):
             self._latency.log_turn_report(turn_id=current_turn_id)
             farewell_handle = self._agent_session.say(end_reply)
             asyncio.create_task(self._handle_opt_out_farewell(farewell_handle))
+            raise StopResponse()
+
+        # 4b. Every qualification field is collected: close the call.
+        # This is state-driven, not transcript matching: the policy returns
+        # "handoff" only when all required fields have a value (or were skipped
+        # after the clarification cap). Previously this branch just thanked the
+        # caller and kept the line open, so the next turn looped.
+        if decision.next_stage == "handoff":
+            closing = self._closing_text()
+            log.info(
+                "agent.all_fields_collected_closing",
+                session_id=self._session_id,
+                custom_mode=self._session.custom_mode,
+                turn_id=current_turn_id,
+            )
+            if self._call_logger:
+                self._call_logger.set_status("COMPLETED")
+                self._call_logger.record_turn_response(
+                    current_turn_id, closing, "PYTHON_DIRECT"
+                )
+            self._latency.log_turn_report(turn_id=current_turn_id)
+            farewell_handle = self._agent_session.say(closing)
+            asyncio.create_task(self._handle_final_farewell(farewell_handle))
             raise StopResponse()
 
         # 5. Handle Direct Response (qualification question)
@@ -1459,6 +1608,12 @@ async def entrypoint(ctx: JobContext) -> None:
         silence_timeout=silence_timeout,
     )
     preemptive_enabled = os.environ.get("PREEMPTIVE_GENERATION", "true").lower() in ("true", "1", "yes")
+    # Custom agents have no regex fast path for their fields, so the preemptive
+    # reply (built from the partial transcript) cannot see the answer and asks
+    # the same question again. Disable it for them by default: correctness beats
+    # the ~200 ms it saves. Real-estate (Priya) keeps preemptive generation.
+    if session.custom_mode and not _env_bool("PREEMPTIVE_GENERATION_CUSTOM", False):
+        preemptive_enabled = False
     preemptive_tts_enabled = os.environ.get("PREEMPTIVE_TTS", "false").lower() in ("true", "1", "yes")
     # A preemptive call can be rejected by Groq (gpt-oss sometimes emits a tool
     # call even with tool_choice="none"). LiveKit's default 3 retries turn that
@@ -1517,6 +1672,7 @@ async def entrypoint(ctx: JobContext) -> None:
         agent_session=session_voice,
         call_logger=call_logger,
         instructions_override=system_prompt or None,
+        closing_message=str(behavior_cfg.get("closing_message") or ""),
     )
     if isinstance(stt_provider, SonioxV6STT) and stt_provider.agent_text_enabled:
         agent._soniox_send_agent_text = stt_provider.send_agent_text

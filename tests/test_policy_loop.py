@@ -64,7 +64,7 @@ def test_dynamic_context_uses_speculative_facts_override():
     )
 
     assert "location: Hyderabad" in dynamic
-    assert "Next missing field to collect: budget_rupees" in dynamic
+    assert "Next field to collect: budget_rupees" in dynamic
 
 
 def test_speculative_facts_are_turn_scoped():
