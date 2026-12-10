@@ -80,18 +80,28 @@ export function DemoCall({ agentName, maxSeconds }: { agentName: string; maxSeco
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code }),
       });
-      const payload = (await response.json()) as {
+      const rawText = await response.text();
+      let payload: {
         url?: string;
         token?: string;
         error?: string;
         message?: string;
-      };
+      } = {};
+      if (rawText) {
+        try {
+          payload = JSON.parse(rawText) as typeof payload;
+        } catch {
+          throw new Error(`Token endpoint returned non-JSON (HTTP ${response.status}).`);
+        }
+      }
       if (response.status === 401) {
         setNeedsCode(true);
         throw new Error("Enter the access code to start the demo.");
       }
       if (!response.ok || !payload.url || !payload.token) {
-        throw new Error(payload.message ?? payload.error ?? "Could not start the call.");
+        throw new Error(
+          payload.message ?? payload.error ?? `Could not start the call (HTTP ${response.status}).`,
+        );
       }
 
       const attachAudioTrack = (track: Track) => {
