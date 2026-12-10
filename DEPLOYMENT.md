@@ -233,6 +233,48 @@ build is live. If `call.ended` still leaves rows "live", redeploy the dashboard
 from the latest commit — the integer `avg_response_ms` bug was fixed in
 `762d6ee`.
 
+## Client demo page (`/demo`)
+
+Send clients `https://your-dashboard.example.com/demo` instead of an app link.
+The page is public (no login), shows a single **Talk to Priya** button, and
+starts a real browser call. It lives in its own folder
+(`dashboard/src/app/demo`) and does not use the dashboard shell.
+
+- The token endpoint (`/api/demo/token`) can only start a call with
+  `DEMO_AGENT_ID` (Priya by default). A shared link cannot reach other agents.
+- Calls are created with `is_test = true`, so they never enter campaign
+  reports and are never called back.
+- Limits: one call per `DEMO_COOLDOWN_SECONDS` (60) and
+  `DEMO_CALLS_PER_HOUR` (6) per IP, plus `DEMO_DAILY_CALL_LIMIT` (200). The
+  call hard-stops at `DEMO_MAX_CALL_SECONDS` (240).
+- Set `DEMO_ACCESS_CODE` to require a code before the call starts.
+- Rate limiting is in-memory per instance. On Cloud Run with several
+  instances the effective limit is higher; use the daily cap as the backstop.
+
+The middleware allowlists `/demo` and `/api/demo`; everything else still
+requires login. `GET /api/health` remains the public probe.
+
+## Cost per minute
+
+`scripts/cost_report.py` reads the real `calls.usage` JSONB and prints tokens,
+characters and cost per minute:
+
+```bash
+python scripts/cost_report.py --days 30
+python scripts/cost_report.py --days 30 --agent Priya --csv calls.csv
+```
+
+It skips failed/stale rows and calls with implausible TTS characters. Prices
+come from `PRICE_*` environment variables (see `.env.example`). With the
+defaults (Qwen3-32B, Cartesia, Soniox, LiveKit) a measured Priya call is about
+**$0.025/minute**; Cartesia characters are ~80% of that, the LLM is ~5%.
+
+**Qwen prompt caching does not exist on Groq.** Caching is only available for
+`openai/gpt-oss-20b`, `gpt-oss-120b` and `gpt-oss-safeguard-20b`, so
+`cached_tokens` will stay 0 and input is billed at the full rate. Moving to
+`openai/gpt-oss-120b` gives a 50% cached-input discount and is cheaper per
+input token than Qwen, if the Telugu quality holds.
+
 ## Important: campaigns are a separate process
 
 The voice agent only handles calls. Campaigns are executed by the campaign

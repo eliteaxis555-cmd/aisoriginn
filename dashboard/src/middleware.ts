@@ -14,9 +14,15 @@ export async function middleware(request: NextRequest) {
 
   const path = request.nextUrl.pathname;
   // Machine endpoints: the agent uses its own secret and the health probe is
-  // intentionally public (no tenant data). They must not pay for a session
-  // lookup or be redirected to /login.
-  if (path.startsWith("/api/agent") || path === "/api/health") {
+  // intentionally public (no tenant data). The client demo page and its token
+  // endpoint are public by design (single agent, rate-limited).
+  if (
+    path.startsWith("/api/agent") ||
+    path === "/api/health" ||
+    path.startsWith("/api/demo") ||
+    path === "/demo" ||
+    path.startsWith("/demo/")
+  ) {
     return NextResponse.next();
   }
 
