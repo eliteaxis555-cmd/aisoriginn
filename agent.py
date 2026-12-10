@@ -1608,12 +1608,6 @@ async def entrypoint(ctx: JobContext) -> None:
         silence_timeout=silence_timeout,
     )
     preemptive_enabled = os.environ.get("PREEMPTIVE_GENERATION", "true").lower() in ("true", "1", "yes")
-    # Custom agents have no regex fast path for their fields, so the preemptive
-    # reply (built from the partial transcript) cannot see the answer and asks
-    # the same question again. Disable it for them by default: correctness beats
-    # the ~200 ms it saves. Real-estate (Priya) keeps preemptive generation.
-    if session.custom_mode and not _env_bool("PREEMPTIVE_GENERATION_CUSTOM", False):
-        preemptive_enabled = False
     preemptive_tts_enabled = os.environ.get("PREEMPTIVE_TTS", "false").lower() in ("true", "1", "yes")
     # A preemptive call can be rejected by Groq (gpt-oss sometimes emits a tool
     # call even with tool_choice="none"). LiveKit's default 3 retries turn that

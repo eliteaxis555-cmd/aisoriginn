@@ -282,10 +282,9 @@ Why the agent used to re-ask answered questions, and what changed:
   private `_chat_ctx` (the last committed state), so rolling the history
   between turns could drop the newest exchange.
 - History window raised from 2 to 10 exchanges.
-- Preemptive generation is disabled by default for custom agents
-  (`PREEMPTIVE_GENERATION_CUSTOM=true` re-enables it). They have no regex fast
-  path for their fields, so the preemptive reply saw no answer and asked the
-  same question again. Priya keeps preemptive generation on.
+- Preemptive generation is unchanged for every agent. Earlier this fix
+  disabled it for custom agents; that changed the live pipeline, so it was
+  reverted. Priya and custom agents both keep their existing settings.
 
 ### Latency
 
