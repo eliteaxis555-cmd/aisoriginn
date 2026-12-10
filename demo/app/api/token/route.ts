@@ -1,13 +1,16 @@
-import { createDemoRoom, DEFAULT_AGENT_ID, livekitConfigured, supabaseAdmin } from "@/lib/server";
+import { createDemoRoom, DEFAULT_AGENT_ID, livekitConfigured } from "@/lib/server";
 
 export const dynamic = "force-dynamic";
 
 /**
  * Public token endpoint for the client demo.
  *
+ * No database, no dashboard, no agent secret: it creates a LiveKit room and
+ * returns a browser token. The agent joins the room, reads `agent_id` from the
+ * metadata, and fetches its own config from the dashboard as usual.
+ *
  * It can only ever start a call with ONE agent (DEMO_AGENT_ID, Priya by
- * default), so a shared link cannot be used to burn credits on every agent in
- * the org. Calls are created as tests, rate-limited per IP and capped per day.
+ * default), so a shared link cannot reach other agents.
  */
 
 const WINDOW_MS = 60 * 60 * 1000;
@@ -85,46 +88,7 @@ export async function POST(request: Request) {
   }
 
   const agentId = (process.env.DEMO_AGENT_ID ?? DEFAULT_AGENT_ID).trim();
-  const admin = supabaseAdmin();
-
-  const { data: agent } = await admin
-    .from("agents")
-    .select("id, name, org_id")
-    .eq("id", agentId)
-    .maybeSingle();
-
-  if (!agent) {
-    return Response.json({ error: "demo_agent_not_found" }, { status: 503 });
-  }
-
   const roomName = `vaani-demo-${Date.now().toString(36)}`;
-
-  // Create the call row first so call.started/call.ended always update it.
-  let callId: string | null = null;
-  try {
-    const { data: call } = await admin
-      .from("calls")
-      .insert({
-        org_id: agent.org_id,
-        agent_id: agent.id,
-        direction: "outbound",
-        from_number: "+910000000000",
-        to_number: "+910000000001",
-        is_test: true,
-        status: "in_progress",
-        livekit_room: roomName,
-        queued_at: new Date().toISOString(),
-        ringing_at: new Date().toISOString(),
-        answered_at: new Date().toISOString(),
-        transcript_status: "processing",
-        recording_status: "none",
-      })
-      .select("id")
-      .single();
-    callId = (call?.id as string | undefined) ?? null;
-  } catch {
-    // A dashboard hiccup must never block the demo call.
-  }
 
   try {
     const room = await createDemoRoom({
@@ -132,8 +96,7 @@ export async function POST(request: Request) {
       displayName: "Demo caller",
       roomName,
       metadata: {
-        agent_id: agent.id,
-        call_id: callId,
+        agent_id: agentId,
         is_test: true,
         source: "public_demo",
       },
@@ -144,8 +107,7 @@ export async function POST(request: Request) {
         url: room.url,
         token: room.token,
         room: room.room,
-        callId,
-        agent: agent.name,
+        agent: "Priya",
         maxSeconds: envInt("DEMO_MAX_CALL_SECONDS", 240),
       },
       { headers: { "cache-control": "no-store" } },

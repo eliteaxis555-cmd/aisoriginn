@@ -9,7 +9,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.49.4",
     "livekit-client": "^2.26.2",
     "livekit-server-sdk": "^2.20.1",
     "lucide-react": "^0.503.0",

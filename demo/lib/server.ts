@@ -1,8 +1,9 @@
-import { createClient } from "@supabase/supabase-js";
 import { AccessToken, RoomServiceClient } from "livekit-server-sdk";
 
 /**
- * Server-only helpers for the demo. Nothing here is imported by the browser.
+ * Server-only LiveKit helpers for the demo. Nothing here is imported by the
+ * browser, and the demo does not use Supabase at all: it only creates a room
+ * and hands the browser a token.
  */
 
 function required(name: string): string {
@@ -17,14 +18,6 @@ export function livekitConfigured(): boolean {
   );
 }
 
-export function supabaseAdmin() {
-  return createClient(
-    required("NEXT_PUBLIC_SUPABASE_URL"),
-    required("SUPABASE_SERVICE_ROLE_KEY"),
-    { auth: { persistSession: false, autoRefreshToken: false } },
-  );
-}
-
 /** Priya — Site Visit Qualifier. Override with DEMO_AGENT_ID. */
 export const DEFAULT_AGENT_ID = "da39a0c2-1ad3-469a-915c-74d4c026ef01";
 
@@ -36,8 +29,10 @@ export interface DemoRoom {
 
 /**
  * Creates a throwaway room and returns a participant token for the browser.
+ *
  * The LiveKit worker auto-dispatches into new rooms and reads `room.metadata`
- * for the agent id and call id, so no explicit dispatch is needed.
+ * for the agent id. With no `call_id`, the agent creates the call row itself
+ * when it posts `call.started`, so the transcript still reaches the dashboard.
  */
 export async function createDemoRoom({
   identity,
@@ -53,11 +48,10 @@ export async function createDemoRoom({
   const url = required("LIVEKIT_URL");
   const apiKey = required("LIVEKIT_API_KEY");
   const secret = required("LIVEKIT_API_SECRET");
-  const host = url
-    .replace(/^wss:\/\//, "https://")
-    .replace(/^ws:\/\//, "http://");
+  const host = url.replace(/^wss:\/\//, "https://").replace(/^ws:\/\//, "http://");
 
   const service = new RoomServiceClient(host, apiKey, secret);
+
   await service.createRoom({
     name: roomName,
     metadata: JSON.stringify(metadata),
