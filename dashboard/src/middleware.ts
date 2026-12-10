@@ -14,15 +14,9 @@ export async function middleware(request: NextRequest) {
 
   const path = request.nextUrl.pathname;
   // Machine endpoints: the agent uses its own secret and the health probe is
-  // intentionally public (no tenant data). The client demo page and its token
-  // endpoint are public by design (single agent, rate-limited).
-  if (
-    path.startsWith("/api/agent") ||
-    path === "/api/health" ||
-    path.startsWith("/api/demo") ||
-    path === "/demo" ||
-    path.startsWith("/demo/")
-  ) {
+  // intentionally public (no tenant data). The client demo is a separate
+  // Vercel app, so nothing demo-related is served here.
+  if (path.startsWith("/api/agent") || path === "/api/health") {
     return NextResponse.next();
   }
 

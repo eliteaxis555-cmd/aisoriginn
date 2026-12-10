@@ -1,18 +1,14 @@
-import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { createBrowserTestRoom, livekitConfigured } from "@/lib/livekit";
+import { createDemoRoom, DEFAULT_AGENT_ID, livekitConfigured, supabaseAdmin } from "@/lib/server";
 
 export const dynamic = "force-dynamic";
 
 /**
- * Public token endpoint for the client demo page.
+ * Public token endpoint for the client demo.
  *
  * It can only ever start a call with ONE agent (DEMO_AGENT_ID, Priya by
  * default), so a shared link cannot be used to burn credits on every agent in
  * the org. Calls are created as tests, rate-limited per IP and capped per day.
  */
-
-// Priya — Site Visit Qualifier. Override with DEMO_AGENT_ID.
-const DEFAULT_AGENT_ID = "da39a0c2-1ad3-469a-915c-74d4c026ef01";
 
 const WINDOW_MS = 60 * 60 * 1000;
 const attempts = new Map<string, number[]>();
@@ -27,7 +23,7 @@ function envInt(name: string, fallback: number): number {
 function clientIp(request: Request): string {
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded) return forwarded.split(",")[0]!.trim();
-  return request.headers.get("x-real-ip") ?? "unknown";
+  return request.headers.get("x-real-ip")?.trim() || "unknown";
 }
 
 function rateLimit(ip: string) {
@@ -89,7 +85,7 @@ export async function POST(request: Request) {
   }
 
   const agentId = (process.env.DEMO_AGENT_ID ?? DEFAULT_AGENT_ID).trim();
-  const admin = createSupabaseAdminClient();
+  const admin = supabaseAdmin();
 
   const { data: agent } = await admin
     .from("agents")
@@ -131,7 +127,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const room = await createBrowserTestRoom({
+    const room = await createDemoRoom({
       identity: `demo-${ip.replace(/\W/g, "").slice(-6)}-${Date.now().toString(36).slice(-4)}`,
       displayName: "Demo caller",
       roomName,

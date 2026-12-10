@@ -233,26 +233,47 @@ build is live. If `call.ended` still leaves rows "live", redeploy the dashboard
 from the latest commit — the integer `avg_response_ms` bug was fixed in
 `762d6ee`.
 
-## Client demo page (`/demo`)
+## Client demo app (`demo/`, deploy to Vercel)
 
-Send clients `https://your-dashboard.example.com/demo` instead of an app link.
-The page is public (no login), shows a single **Talk to Priya** button, and
-starts a real browser call. It lives in its own folder
-(`dashboard/src/app/demo`) and does not use the dashboard shell.
+The client demo is a **standalone Next.js app** in its own top-level folder, not
+part of the dashboard. Send clients the demo URL instead of an app link: no
+login, no navigation, one **Talk to Priya** button that starts a real browser
+call.
 
-- The token endpoint (`/api/demo/token`) can only start a call with
-  `DEMO_AGENT_ID` (Priya by default). A shared link cannot reach other agents.
+```
+demo/
+├── app/page.tsx            landing page
+├── app/demo-call.tsx       LiveKit room client (relay first, direct fallback)
+├── app/api/token/route.ts  public token endpoint
+├── lib/server.ts           Supabase + LiveKit server helpers
+├── middleware.ts           optional Origin allowlist + CORS
+└── .env.example
+```
+
+Deploy to Vercel:
+
+1. Push this repo to GitHub (already done).
+2. Vercel → **Add New → Project**, import the repo, set **Root Directory** to
+   `demo`, framework Next.js.
+3. Add the env vars from `demo/.env.example` (Supabase service role, LiveKit
+   key/secret, `DEMO_AGENT_ID`, optional `DEMO_ACCESS_CODE`).
+4. Deploy. The root URL is the demo page; `/api/token` mints the room.
+
+Locally: `cd demo && npm install && npm run dev` → http://localhost:3001
+(the dashboard keeps port 3000).
+
+Safety:
+
+- The token endpoint can only start a call with `DEMO_AGENT_ID` (Priya). A
+  shared link cannot reach other agents.
 - Calls are created with `is_test = true`, so they never enter campaign
   reports and are never called back.
-- Limits: one call per `DEMO_COOLDOWN_SECONDS` (60) and
-  `DEMO_CALLS_PER_HOUR` (6) per IP, plus `DEMO_DAILY_CALL_LIMIT` (200). The
-  call hard-stops at `DEMO_MAX_CALL_SECONDS` (240).
-- Set `DEMO_ACCESS_CODE` to require a code before the call starts.
-- Rate limiting is in-memory per instance. On Cloud Run with several
-  instances the effective limit is higher; use the daily cap as the backstop.
+- Limits: one call per `DEMO_COOLDOWN_SECONDS` (60) and `DEMO_CALLS_PER_HOUR`
+  (6) per IP, plus `DEMO_DAILY_CALL_LIMIT` (200). The call hard-stops at
+  `DEMO_MAX_CALL_SECONDS` (240).
+- `DEMO_ALLOWED_ORIGINS` restricts which browser origins may request a token.
 
-The middleware allowlists `/demo` and `/api/demo`; everything else still
-requires login. `GET /api/health` remains the public probe.
+Rate limiting is in-memory per Vercel instance; the daily cap is the backstop.
 
 ## How calls end
 

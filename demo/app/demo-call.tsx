@@ -75,7 +75,7 @@ export function DemoCall({ agentName, maxSeconds }: { agentName: string; maxSeco
     endedRef.current = false;
 
     try {
-      const response = await fetch("/api/demo/token", {
+      const response = await fetch("/api/token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code }),
