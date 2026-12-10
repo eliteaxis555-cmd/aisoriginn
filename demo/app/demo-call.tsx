@@ -94,42 +94,84 @@ export function DemoCall({ agentName, maxSeconds }: { agentName: string; maxSeco
         throw new Error(payload.message ?? payload.error ?? "Could not start the call.");
       }
 
+      const attachAudioTrack = (track: Track) => {
+        if (track.kind !== Track.Kind.Audio) return;
+        audioReadyRef.current = true;
+        if (audioRef.current) {
+          const element = track.attach();
+          element.autoplay = true;
+          audioRef.current.appendChild(element);
+          void element.play().catch(() => setNeedsAudio(true));
+        }
+      };
+
       const makeRoom = (options?: RoomOptions) => {
         const room = new Room({ adaptiveStream: true, dynacast: true, ...options });
-        room.on(RoomEvent.TrackSubscribed, (track) => {
-          if (track.kind !== Track.Kind.Audio) return;
-          audioReadyRef.current = true;
-          if (audioRef.current) {
-            const element = track.attach();
-            element.autoplay = true;
-            audioRef.current.appendChild(element);
-            void element.play().catch(() => setNeedsAudio(true));
-          }
-        });
+        room.on(RoomEvent.TrackSubscribed, (track) => attachAudioTrack(track));
         room.on(RoomEvent.TrackUnsubscribed, (track) => {
           track.detach().forEach((element) => element.remove());
         });
-        room.on(RoomEvent.ParticipantConnected, () => setAgentPresent(true));
-        room.on(RoomEvent.ParticipantDisconnected, () => setAgentPresent(false));
+        room.on(RoomEvent.ParticipantConnected, () => {
+          if (roomRef.current === room) setAgentPresent(true);
+        });
+        room.on(RoomEvent.ParticipantDisconnected, () => {
+          if (roomRef.current === room) setAgentPresent(room.remoteParticipants.size > 0);
+        });
         room.on(RoomEvent.Disconnected, () => {
           if (roomRef.current === room) void end("user");
         });
         return room;
       };
 
+      const connectWithTimeout = async (
+        room: Room,
+        url: string,
+        token: string,
+        options?: { rtcConfig?: RTCConfiguration },
+        timeoutMs = 15000,
+      ) => {
+        let timerId: number | undefined;
+        try {
+          await Promise.race([
+            room.connect(url, token, options),
+            new Promise((_, reject) => {
+              timerId = window.setTimeout(
+                () => reject(new Error("Timed out connecting to LiveKit. Check your network and try again.")),
+                timeoutMs,
+              );
+            }),
+          ]);
+        } finally {
+          if (timerId !== undefined) window.clearTimeout(timerId);
+        }
+      };
+
       let room = makeRoom();
       roomRef.current = room;
 
       try {
-        await room.connect(payload.url, payload.token, {
-          rtcConfig: { iceTransportPolicy: "relay" },
-        });
+        await connectWithTimeout(room, payload.url, payload.token, undefined, 12000);
       } catch {
-        // Some networks block TURN; retry direct once.
+        // Retry over TURN relay in case direct UDP/ICE is blocked by a firewall.
+        roomRef.current = null;
         await room.disconnect().catch(() => undefined);
         room = makeRoom();
         roomRef.current = room;
-        await room.connect(payload.url, payload.token);
+        await connectWithTimeout(
+          room,
+          payload.url,
+          payload.token,
+          { rtcConfig: { iceTransportPolicy: "relay" } },
+          15000,
+        );
+      }
+
+      for (const participant of room.remoteParticipants.values()) {
+        for (const publication of participant.trackPublications.values()) {
+          if (publication.track && publication.kind === Track.Kind.Audio && publication.isSubscribed) {
+            attachAudioTrack(publication.track);
+          }
+        }
       }
 
       setAgentPresent(room.remoteParticipants.size > 0);
